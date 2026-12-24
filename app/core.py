@@ -54,7 +54,7 @@ class Config:
     # SHA-256 hash of the master admin recovery token (never the token itself)
     master_token_hash: str = ""
     admin_session_hours: float = 12.0
-    virus_scan: bool = True
+    virus_scan: bool = False
     virustotal_api_key: str = ""
 
     @classmethod
@@ -76,7 +76,7 @@ class Config:
             min_free_gb=float(os.getenv("MIN_FREE_GB", "5")),
             master_token_hash=os.getenv("MASTER_TOKEN_HASH", "").strip().lower(),
             admin_session_hours=float(os.getenv("ADMIN_SESSION_HOURS", "12")),
-            virus_scan=os.getenv("VIRUS_SCAN", "1").lower() not in ("0", "false", "no"),
+            virus_scan=os.getenv("VIRUS_SCAN", "0").lower() in ("1", "true", "yes"),
             virustotal_api_key=os.getenv("VIRUSTOTAL_API_KEY", "").strip(),
         )
         if not cfg.bot_token and not cfg.session_string:

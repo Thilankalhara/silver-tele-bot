@@ -26,7 +26,7 @@ services:
       - key: ADMIN_SESSION_HOURS
         value: "12"
       - key: VIRUS_SCAN
-        value: "1"
+        value: "0"
       - key: VIRUSTOTAL_API_KEY
         sync: false
       - key: PART_MIB

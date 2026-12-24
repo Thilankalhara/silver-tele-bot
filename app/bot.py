@@ -28,7 +28,6 @@ from auth import (generate_totp_secret, hash_password, hash_token, totp_uri,
                   verify_master_token, verify_password, verify_totp)
 from core import (Config, Database, download_url, human_size,
                   process_local_file, validate_url)
-from scanner import scan_file
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -140,25 +139,6 @@ async def run_job(url: str, status_msg: Message) -> None:
     job_dir = Path(tempfile.mkdtemp(prefix="job_", dir=cfg.work_dir))
     try:
         src = await download_url(url, job_dir, cfg, progress)
-
-        if cfg.virus_scan:
-            try:
-                await status_msg.edit_text(f"Downloaded {src.name}. Virus scanning...")
-            except Exception:
-                pass
-            report = await scan_file(src, cfg.virustotal_api_key)
-            await app.send_message(status_msg.chat.id, report.format(src.name))
-            if report.verdict == "infected":
-                shutil.rmtree(job_dir, ignore_errors=True)
-                await status_msg.edit_text(
-                    "INFECTED file blocked. Not uploaded to Telegram. "
-                    "Server copy deleted (storage released).")
-                return
-            try:
-                await status_msg.edit_text(
-                    f"Virus scan: {report.verdict.upper()}. Splitting & uploading {src.name}...")
-            except Exception:
-                pass
 
         uploader = TelegramUploader(app, cfg.storage_chat_id)
         file_id = await process_local_file(src, url, cfg, db, uploader, progress)
