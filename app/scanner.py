@@ -27,6 +27,7 @@ class ScanReport:
     size: int
     mime: str
     clamav: str
+    virustotal: str = ""
     findings: list[str] = field(default_factory=list)
 
     def format(self, name: str) -> str:
@@ -40,6 +41,8 @@ class ScanReport:
             f"SHA-256: {self.sha256}",
             f"ClamAV: {self.clamav}",
         ]
+        if self.virustotal:
+            lines.append(f"VirusTotal: {self.virustotal}")
         lines.extend(f"- {f}" for f in self.findings)
         return "\n".join(lines)
 
@@ -139,19 +142,74 @@ def _inspect(path: Path) -> list[str]:
     return findings
 
 
-async def scan_file(path: Path) -> ScanReport:
+async def _check_virustotal(sha256: str, api_key: str) -> tuple[str, str]:
+    """Query VirusTotal v3 by SHA-256 hash using ~0 RAM. Returns (summary, status)."""
+    if not api_key:
+        return "not configured (set VIRUSTOTAL_API_KEY for 70+ engine scan)", "unconfigured"
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(
+                f"https://www.virustotal.com/api/v3/files/{sha256}",
+                headers={"x-apikey": api_key},
+            )
+        if resp.status_code == 404:
+            return "file hash not in VirusTotal database yet", "unknown"
+        if resp.status_code in (401, 403):
+            return "invalid VirusTotal API key", "error"
+        if resp.status_code == 429:
+            return "VirusTotal rate limit reached", "error"
+        resp.raise_for_status()
+        stats = (
+            resp.json()
+            .get("data", {})
+            .get("attributes", {})
+            .get("last_analysis_stats", {})
+        )
+        mal = int(stats.get("malicious", 0))
+        susp = int(stats.get("suspicious", 0))
+        harmless = int(stats.get("harmless", 0))
+        undetected = int(stats.get("undetected", 0))
+        total = mal + susp + harmless + undetected
+        if mal > 0:
+            return f"{mal}/{total} engines flagged MALICIOUS", "infected"
+        if susp > 0:
+            return f"{susp}/{total} engines flagged suspicious", "suspicious"
+        if total > 0:
+            return f"0/{total} detections (clean)", "clean"
+        return "no engine results", "unknown"
+    except Exception as exc:
+        return f"lookup error: {exc}", "error"
+
+
+async def scan_file(path: Path, virustotal_api_key: str = "") -> ScanReport:
     sha = await asyncio.to_thread(sha256_file, path)
     findings = await asyncio.to_thread(_inspect, path)
-    clamav_text, infected = await _run_clamav(path)
+    (clamav_text, infected), (vt_text, vt_status) = await asyncio.gather(
+        _run_clamav(path),
+        _check_virustotal(sha, virustotal_api_key),
+    )
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    if infected:
+    clamav_unavailable = any(
+        k in clamav_text for k in ("not installed", "scan error", "skipped", "timed out")
+    )
+    if infected or vt_status == "infected":
         verdict = "infected"
-    elif any("zip bomb" in f or "Double extension" in f
-             or "non-executable name" in f for f in findings):
+    elif vt_status == "suspicious" or any(
+        "zip bomb" in f or "Double extension" in f or "non-executable name" in f
+        for f in findings
+    ):
         verdict = "suspicious"
-    elif any(k in clamav_text for k in ("not installed", "scan error", "skipped", "timed out")):
-        verdict = "unknown"
-    else:
+    elif vt_status == "clean" or (not clamav_unavailable and vt_status in ("unconfigured", "clean")):
         verdict = "clean"
-    return ScanReport(verdict=verdict, sha256=sha, size=path.stat().st_size,
-                      mime=mime, clamav=clamav_text, findings=findings)
+    else:
+        verdict = "unknown"
+    return ScanReport(
+        verdict=verdict,
+        sha256=sha,
+        size=path.stat().st_size,
+        mime=mime,
+        clamav=clamav_text,
+        virustotal=vt_text,
+        findings=findings,
+    )

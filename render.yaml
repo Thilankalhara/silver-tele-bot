@@ -27,6 +27,8 @@ services:
         value: "12"
       - key: VIRUS_SCAN
         value: "1"
+      - key: VIRUSTOTAL_API_KEY
+        sync: false
       - key: PART_MIB
         value: "1900"
       - key: UPLOAD_WORKERS

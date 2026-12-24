@@ -146,7 +146,7 @@ async def run_job(url: str, status_msg: Message) -> None:
                 await status_msg.edit_text(f"Downloaded {src.name}. Virus scanning...")
             except Exception:
                 pass
-            report = await scan_file(src)
+            report = await scan_file(src, cfg.virustotal_api_key)
             await app.send_message(status_msg.chat.id, report.format(src.name))
             if report.verdict == "infected":
                 shutil.rmtree(job_dir, ignore_errors=True)

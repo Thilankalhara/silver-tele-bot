@@ -55,6 +55,7 @@ class Config:
     master_token_hash: str = ""
     admin_session_hours: float = 12.0
     virus_scan: bool = True
+    virustotal_api_key: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -76,6 +77,7 @@ class Config:
             master_token_hash=os.getenv("MASTER_TOKEN_HASH", "").strip().lower(),
             admin_session_hours=float(os.getenv("ADMIN_SESSION_HOURS", "12")),
             virus_scan=os.getenv("VIRUS_SCAN", "1").lower() not in ("0", "false", "no"),
+            virustotal_api_key=os.getenv("VIRUSTOTAL_API_KEY", "").strip(),
         )
         if not cfg.bot_token and not cfg.session_string:
             raise ValueError("Set BOT_TOKEN or SESSION_STRING in .env")
