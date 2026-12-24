@@ -92,6 +92,15 @@ def human_size(n: float) -> str:
     return f"{n:.1f} PB"
 
 
+def progress_bar(done: int, total: int, width: int = 16) -> str:
+    if total <= 0:
+        return f"[{'░' * width}]"
+    ratio = max(0.0, min(1.0, done / total))
+    filled = int(round(ratio * width))
+    pct = int(ratio * 100)
+    return f"[{'█' * filled}{'░' * (width - filled)}] {pct}%"
+
+
 def sanitize_filename(name: str) -> str:
     name = unquote(name or "").strip()
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name)
@@ -433,39 +442,48 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
             aria2, f"-x{cfg.aria2_connections}", f"-s{cfg.aria2_connections}",
             "-k1M", "--continue=true", "--auto-file-renaming=false",
             "--allow-overwrite=true", "--file-allocation=none",
+            "--user-agent=Mozilla/5.0",
             "--summary-interval=0", "-d", str(dest_dir), "-o", filename, url,
         ]
+        await progress(f"Downloading {filename}...")
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
             while proc.returncode is None:
                 await asyncio.sleep(3)
                 if dest.exists():
                     done = dest.stat().st_size
-                    pct = f" ({done * 100 // total}%)" if total else ""
-                    await progress(f"Downloading {filename}: {human_size(done)}"
-                                   f"{' / ' + human_size(total) if total else ''}{pct}")
+                    bar = progress_bar(done, total)
+                    size_txt = f"{human_size(done)} / {human_size(total)}" if total else human_size(done)
+                    await progress(f"Downloading {filename}\n{bar}\n{size_txt}")
                 if proc.returncode is not None:
                     break
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=0.1)
                 except asyncio.TimeoutError:
                     pass
-            _, stderr = await proc.communicate()
+            stdout_data, _ = await proc.communicate()
         except asyncio.CancelledError:
             proc.kill()
             raise
         if proc.returncode != 0:
-            raise RuntimeError(f"aria2 failed: {stderr.decode(errors='ignore')[-500:]}")
+            err = stdout_data.decode(errors="ignore").strip() if stdout_data else ""
+            raise RuntimeError(f"aria2 failed (exit {proc.returncode}): {err[-500:]}")
     else:
         import httpx
         async with httpx.AsyncClient(follow_redirects=True, timeout=None) as client:
             async with client.stream("GET", url) as resp:
                 resp.raise_for_status()
+                if not total:
+                    total = int(resp.headers.get("content-length") or 0)
                 done = 0
                 with dest.open("wb") as out:
                     async for data in resp.aiter_bytes(CHUNK):
                         out.write(data)
+                        done += len(data)
+                        bar = progress_bar(done, total)
+                        size_txt = f"{human_size(done)} / {human_size(total)}" if total else human_size(done)
+                        await progress(f"Downloading {filename}\n{bar}\n{size_txt}")
                         done += len(data)
                         if done % (64 * 1024 * 1024) < CHUNK:
                             await progress(f"Downloading {filename}: {human_size(done)}")

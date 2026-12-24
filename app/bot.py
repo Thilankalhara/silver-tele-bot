@@ -142,7 +142,10 @@ async def run_job(url: str, status_msg: Message) -> None:
         src = await download_url(url, job_dir, cfg, progress)
 
         if cfg.virus_scan:
-            await progress(f"Downloaded {src.name}. Virus scanning first...")
+            try:
+                await status_msg.edit_text(f"Downloaded {src.name}. Virus scanning...")
+            except Exception:
+                pass
             report = await scan_file(src)
             await app.send_message(status_msg.chat.id, report.format(src.name))
             if report.verdict == "infected":
@@ -151,6 +154,11 @@ async def run_job(url: str, status_msg: Message) -> None:
                     "INFECTED file blocked. Not uploaded to Telegram. "
                     "Server copy deleted (storage released).")
                 return
+            try:
+                await status_msg.edit_text(
+                    f"Virus scan: {report.verdict.upper()}. Splitting & uploading {src.name}...")
+            except Exception:
+                pass
 
         uploader = TelegramUploader(app, cfg.storage_chat_id)
         file_id = await process_local_file(src, url, cfg, db, uploader, progress)
