@@ -112,7 +112,8 @@ def create_heroku_app(app_name: str, region: str, team_name: str, api_key: str) 
     return created_name
 
 
-def _git_run(args: list[str], repo_path: Path, env: dict[str, str]) -> None:
+def _git_run(args: list[str], repo_path: Path, env: dict[str, str],
+             secrets: list[str] | None = None) -> None:
     try:
         result = subprocess.run(
             args, cwd=repo_path, env=env, text=True,
@@ -121,9 +122,11 @@ def _git_run(args: list[str], repo_path: Path, env: dict[str, str]) -> None:
     except subprocess.TimeoutExpired:
         raise RuntimeError("Heroku Git deployment timed out; check the app's Activity page before retrying.") from None
     if result.returncode:
+        detail = _redact((result.stderr or result.stdout or "").strip(), secrets or [])
+        suffix = f": {detail[:400]}" if detail else ""
         raise RuntimeError(
             f"Heroku Git command failed with exit code {result.returncode}; "
-            "check the app stack, API-key access, and Heroku Activity page."
+            f"check the app stack, API-key access, and Heroku Activity page{suffix}"
         )
 
 
@@ -174,7 +177,7 @@ def deploy_heroku(app_name: str, api_key: str, config_vars: dict[str, str],
         askpass.write_text(
             "#!/bin/sh\n"
             "case \"$1\" in\n"
-            "  *sername*) printf '%s\\n' '' ;;\n"
+            "  *sername*) printf '%s\\n' 'heroku' ;;\n"
             "  *assword*) printf '%s\\n' \"$HEROKU_API_KEY\" ;;\n"
             "  *) exit 1 ;;\n"
             "esac\n",
@@ -191,9 +194,9 @@ def deploy_heroku(app_name: str, api_key: str, config_vars: dict[str, str],
         _git_run(
             ["git", "remote", "add", "heroku",
              f"https://git.heroku.com/{app_name}.git"],
-            checkout, git_env,
+            checkout, git_env, secrets=[api_key],
         )
-        _git_run(["git", "push", "heroku", "HEAD:main"], checkout, git_env)
+        _git_run(["git", "push", "heroku", "HEAD:main"], checkout, git_env, secrets=[api_key])
 
     return (
         f"Heroku build submitted for {app_name}. Scale one worker dyno in the "
