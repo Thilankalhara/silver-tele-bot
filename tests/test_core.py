@@ -52,13 +52,20 @@ def test_pipeline_split_upload_auto_release(tmp_path):
     src = job / "setup.bin"
     src.write_bytes(os.urandom(2_600_000))  # 3 parts at 1 MiB
     uploader = FakeUploader()
+    progress_updates = []
+
+    async def progress(text: str) -> None:
+        progress_updates.append(text)
 
     file_id = asyncio.run(process_local_file(src, "https://example.com/setup.bin",
-                                             cfg, db, uploader))
+                                             cfg, db, uploader, progress))
     row = db.get_file(file_id)
     assert row["status"] == "completed"
     assert len(db.get_parts(file_id)) == 3
     assert all(p["tg_file_id"] for p in db.get_parts(file_id))
+    assert any(text.startswith("Hashing setup.bin\n") for text in progress_updates)
+    assert any(text.startswith("Preparing part 1/3: setup.bin\n")
+               for text in progress_updates)
     # Auto-release: original, parts, and job folder are gone.
     assert not src.exists()
     assert not job.exists()

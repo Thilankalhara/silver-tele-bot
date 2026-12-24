@@ -534,8 +534,21 @@ async def process_local_file(src: Path, source_url: str, cfg: Config, db: Databa
     job_dir = src.parent
     try:
         size = src.stat().st_size
-        await progress(f"Hashing {src.name} ({human_size(size)})...")
-        sha = await asyncio.to_thread(sha256_file, src)
+        digest = hashlib.sha256()
+        hashed = 0
+        with src.open("rb") as fin:
+            while True:
+                data = fin.read(CHUNK)
+                if not data:
+                    break
+                digest.update(data)
+                hashed += len(data)
+                await progress(
+                    f"Hashing {src.name}\n"
+                    f"{progress_bar(hashed, size)}\n"
+                    f"{human_size(hashed)} / {human_size(size)}"
+                )
+        sha = digest.hexdigest()
         existing = db.find_by_hash(sha, exclude_id=file_id)
         if existing:
             db.update_file(file_id, status="duplicate", size=size, sha256=sha,
@@ -599,6 +612,7 @@ async def process_local_file(src: Path, source_url: str, cfg: Config, db: Databa
                     part_name = f"{src.name}.part{idx + 1:03d}"
                     part_path = job_dir / part_name
                     written = 0
+                    current_part_size = min(part_size, size - idx * part_size)
                     part_hash = hashlib.sha256()
                     with part_path.open("wb") as fout:
                         while written < part_size:
@@ -608,6 +622,11 @@ async def process_local_file(src: Path, source_url: str, cfg: Config, db: Databa
                             fout.write(data)
                             part_hash.update(data)
                             written += len(data)
+                            await progress(
+                                f"Preparing part {idx + 1}/{total_parts}: {src.name}\n"
+                                f"{progress_bar(written, current_part_size)}\n"
+                                f"{human_size(written)} / {human_size(current_part_size)}"
+                            )
                     if written == 0:
                         part_path.unlink(missing_ok=True)
                         break
