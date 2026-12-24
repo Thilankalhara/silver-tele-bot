@@ -399,7 +399,10 @@ class Database:
 
 
 class Uploader(Protocol):
-    async def upload_part(self, path: Path, caption: str) -> dict:
+    async def upload_part(
+        self, path: Path, caption: str,
+        on_progress: Optional[Callable[[int, int], Awaitable[None]]] = None,
+    ) -> dict:
         """Return {'file_id':..., 'message_id':..., 'chat_id':...}"""
         ...
 
