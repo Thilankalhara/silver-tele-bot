@@ -10,8 +10,8 @@ class DownloadJob:
     requester_id: int
 
 
-def remove_queued_jobs_for_requester(
-    queue: asyncio.Queue[DownloadJob], requester_id: int
+def remove_queued_jobs(
+    queue: asyncio.Queue[DownloadJob], requester_id: int | None = None
 ) -> list[DownloadJob]:
     cancelled = []
     retained = []
@@ -22,7 +22,7 @@ def remove_queued_jobs_for_requester(
         except asyncio.QueueEmpty:
             break
         queue.task_done()
-        if job.requester_id == requester_id:
+        if requester_id is None or job.requester_id == requester_id:
             cancelled.append(job)
         else:
             retained.append(job)

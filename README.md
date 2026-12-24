@@ -123,15 +123,15 @@ Review `.env.example` for the complete template. The Docker Compose configuratio
 | --- | --- |
 | `/start` | Show help or request access |
 | `/id` | Show the sender's Telegram user ID and current chat ID |
-| `/download <url>` | Queue a download |
-| `/stop` | Cancel your active download and your queued downloads |
+| `/download <url>` | Queue an HTTP/HTTPS download; invalid links are rejected |
+| `/stop` | Cancel your own active and queued downloads; `/stop all` is admin-only |
 | `/list` | List completed files |
 | `/search <name>` | Search the completed-file catalog |
 | `/export <id>` | Send the stored parts, manifest, and joiner |
 | `/status` | Show queue and disk status |
 | `/admin` | Admin login and dashboard |
 
-Bot-token sessions register this command list with Telegram at startup. User-session mode cannot configure the slash-command menu.
+Bot-token sessions register this command list with Telegram at startup. User-session mode cannot configure the slash-command menu. Admins can use `/stop all` after logging in to cancel the active job and every queued job.
 
 New users must request access and be approved. Admin commands include `/admin users`, `/admin approve <id>`, `/admin ban <id>`, `/admin unban <id>`, `/admin remove <id>`, `/admin promote <id>`, `/admin demote <id>`, `/admin changepassword`, `/admin mfa`, and `/admin logout`. Only the owner can promote or demote admins.
 

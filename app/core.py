@@ -452,6 +452,8 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
             "-k1M", "--continue=true", "--auto-file-renaming=false",
             "--allow-overwrite=true", "--file-allocation=none",
             "--user-agent=Mozilla/5.0",
+            "--connect-timeout=15", "--timeout=30",
+            "--max-tries=3", "--retry-wait=2",
             "--summary-interval=0", "-d", str(dest_dir), "-o", filename, url,
         ]
         await progress(
@@ -473,6 +475,7 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
                     tail_chunks.pop(0)
 
         drain_task = asyncio.create_task(_drain_stdout())
+        started_at = time.monotonic()
         try:
             while proc.returncode is None:
                 await asyncio.sleep(2)
@@ -481,6 +484,13 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
                     bar = progress_bar(done, total)
                     size_txt = f"{human_size(done)} / {human_size(total)}" if total else human_size(done)
                     await progress(f"Downloading {filename}\n{bar}\n{size_txt}")
+                else:
+                    elapsed = int(time.monotonic() - started_at)
+                    size_txt = f"\nExpected size: {human_size(total)}" if total else ""
+                    await progress(
+                        f"Connecting to {filename}\n"
+                        f"Waiting for first bytes ({elapsed}s){size_txt}"
+                    )
                 if proc.returncode is not None:
                     break
                 try:

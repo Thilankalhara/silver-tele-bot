@@ -33,7 +33,7 @@ from auth import (generate_totp_secret, hash_password, hash_token, totp_uri,
                   verify_master_token, verify_password, verify_totp)
 from core import (Config, Database, download_url, human_size,
                   process_local_file, validate_url)
-from job_queue import DownloadJob, remove_queued_jobs_for_requester
+from job_queue import DownloadJob, remove_queued_jobs
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -59,7 +59,7 @@ BOT_COMMANDS = [
     BotCommand("help", "Show bot help"),
     BotCommand("id", "Show your Telegram IDs"),
     BotCommand("download", "Download a URL to Telegram storage"),
-    BotCommand("stop", "Cancel your active and queued downloads"),
+    BotCommand("stop", "Stop your jobs; admins can stop all"),
     BotCommand("list", "List stored files"),
     BotCommand("search", "Search stored files"),
     BotCommand("export", "Export file parts and joiner"),
@@ -251,7 +251,7 @@ async def cmd_help(_, message: Message) -> None:
         "Download Manager Bot\n\n"
         "Send a download link, or:\n"
         "/download <link> - download, virus scan, split parts, push to Telegram\n"
-        "/stop - cancel your active and queued downloads\n"
+        "/stop - cancel your active and queued downloads; admins can use /stop all\n"
         "/list - stored files\n"
         "/search <name> - search storage\n"
         "/export <id> - parts (part001, part002...) + manifest + joiner\n"
@@ -292,7 +292,7 @@ async def enqueue(url: str, message: Message) -> None:
     try:
         url = validate_url(url)
     except ValueError as exc:
-        await message.reply_text(str(exc))
+        await message.reply_text(f"❌ Invalid link: {exc}")
         return
     status = await message.reply_text(
         f"Queued (position {job_queue.qsize() + 1}): {url}")
@@ -315,17 +315,28 @@ async def cmd_stop(_, message: Message) -> None:
     if not requester:
         return
 
-    queued_jobs = remove_queued_jobs_for_requester(job_queue, requester.id)
-    active_job = (
-        current_task is not None and current_requester_id == requester.id
-    )
+    args = (message.text or "").split()[1:]
+    if len(args) > 1 or (args and args[0].lower() != "all"):
+        await message.reply_text("Usage: /stop [all] (admins only for /stop all)")
+        return
+    stop_all = bool(args)
+    if stop_all and not admin_logged_in(requester.id):
+        await message.reply_text("Admin login required. Use /admin first.")
+        return
+
+    queued_jobs = remove_queued_jobs(
+        job_queue, None if stop_all else requester.id)
+    active_job = current_task is not None and (
+        stop_all or current_requester_id == requester.id)
     if active_job and not current_cancel_requested:
         current_cancel_requested = True
         current_task.cancel()
 
     for job in queued_jobs:
         try:
-            await job.status_message.edit_text("Cancelled by you before it started.")
+            reason = ("Cancelled by admin before it started."
+                      if stop_all else "Cancelled by you before it started.")
+            await job.status_message.edit_text(reason)
         except Exception as exc:
             log.warning("Could not update cancelled job message: %s", exc)
 
@@ -334,10 +345,13 @@ async def cmd_stop(_, message: Message) -> None:
         return
     actions = []
     if active_job:
-        actions.append("stopping your active job")
+        actions.append("stopping the active job" if stop_all
+                       else "stopping your active job")
     if queued_jobs:
         actions.append(f"cancelled {len(queued_jobs)} queued job(s)")
-    await message.reply_text("Done: " + " and ".join(actions) + ".")
+    await message.reply_text(
+        ("Admin stop: " if stop_all else "Done: ")
+        + " and ".join(actions) + ".")
 
 
 @app.on_message(filters.command("list"))
@@ -465,6 +479,7 @@ def dashboard_text() -> str:
         lines.append("CPU/RAM: install psutil for resource stats")
     lines.append(
         "\nCommands:\n"
+        "/stop all - cancel the active job and all queued jobs\n"
         "/admin users - list users\n"
         "/admin approve <id> | /admin ban <id> | /admin unban <id>\n"
         "/admin remove <id> - remove user (owner protected)\n"
@@ -720,8 +735,9 @@ async def text_handler(_, message: Message) -> None:
             await app.send_message(message.chat.id, "Admin password changed.")
             return
 
-    if text.startswith(("http://", "https://")):
-        await enqueue(text.split()[0], message)
+    words = text.strip().split()
+    if words and "://" in words[0]:
+        await enqueue(words[0].rstrip(".,!?"), message)
 
 
 async def main() -> None:
