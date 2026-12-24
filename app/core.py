@@ -437,6 +437,7 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
 
     dest = dest_dir / filename
     aria2 = shutil.which("aria2c")
+    aria2_err = ""
     if aria2:
         cmd = [
             aria2, f"-x{cfg.aria2_connections}", f"-s{cfg.aria2_connections}",
@@ -466,14 +467,27 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
         except asyncio.CancelledError:
             proc.kill()
             raise
-        if proc.returncode != 0:
-            err = stdout_data.decode(errors="ignore").strip() if stdout_data else ""
-            raise RuntimeError(f"aria2 failed (exit {proc.returncode}): {err[-500:]}")
-    else:
-        import httpx
-        async with httpx.AsyncClient(follow_redirects=True, timeout=None) as client:
+        if proc.returncode == 0 and dest.exists():
+            return dest
+        aria2_err = stdout_data.decode(errors="ignore").strip()[-300:] if stdout_data else f"exit {proc.returncode}"
+        for p in (dest, dest_dir / f"{filename}.aria2"):
+            if p.exists():
+                p.unlink(missing_ok=True)
+
+    import httpx
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        async with httpx.AsyncClient(follow_redirects=True, timeout=60, headers=headers) as client:
             async with client.stream("GET", url) as resp:
                 resp.raise_for_status()
+                disposition = resp.headers.get("content-disposition", "")
+                match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disposition)
+                if match:
+                    filename = sanitize_filename(match.group(1))
+                    dest = dest_dir / filename
+                elif resp.url.path:
+                    filename = filename_from_url(str(resp.url))
+                    dest = dest_dir / filename
                 if not total:
                     total = int(resp.headers.get("content-length") or 0)
                 done = 0
@@ -484,9 +498,10 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
                         bar = progress_bar(done, total)
                         size_txt = f"{human_size(done)} / {human_size(total)}" if total else human_size(done)
                         await progress(f"Downloading {filename}\n{bar}\n{size_txt}")
-                        done += len(data)
-                        if done % (64 * 1024 * 1024) < CHUNK:
-                            await progress(f"Downloading {filename}: {human_size(done)}")
+    except Exception as exc:
+        if aria2_err:
+            raise RuntimeError(f"Download failed ({exc}); aria2: {aria2_err}") from None
+        raise
     if not dest.is_file() or dest.stat().st_size == 0:
         raise RuntimeError("Download produced no file")
     return dest
