@@ -124,6 +124,7 @@ Review `.env.example` for the complete template. The Docker Compose configuratio
 | `/start` | Show help or request access |
 | `/id` | Show the sender's Telegram user ID and current chat ID |
 | `/download <url>` | Queue a download |
+| `/stop` | Cancel your active download and your queued downloads |
 | `/list` | List completed files |
 | `/search <name>` | Search the completed-file catalog |
 | `/export <id>` | Send the stored parts, manifest, and joiner |
@@ -136,7 +137,7 @@ On first admin login, send a password of at least eight characters when prompted
 
 ## Export and rebuild a file
 
-Use `/export <id>` and download all parts, `manifest.json`, and the joiner files into the **same folder**. On Windows, run `join_setup.bat`; on a system with Python, run:
+For multi-part files, the bot sends the joiner tools when upload completes. Use the **Export parts** button or `/export <id>` to download all parts, `manifest.json`, and the joiner files into the **same folder**. On Windows, run `join_setup.bat`; on a system with Python, run:
 
 ```bash
 python join_setup.py

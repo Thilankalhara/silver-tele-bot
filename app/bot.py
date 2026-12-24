@@ -28,6 +28,7 @@ from auth import (generate_totp_secret, hash_password, hash_token, totp_uri,
                   verify_master_token, verify_password, verify_totp)
 from core import (Config, Database, download_url, human_size,
                   process_local_file, validate_url)
+from job_queue import DownloadJob, remove_queued_jobs_for_requester
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -48,8 +49,10 @@ app = Client(
     workdir="data",
 )
 
-job_queue: asyncio.Queue = asyncio.Queue()
+job_queue: asyncio.Queue[DownloadJob] = asyncio.Queue()
 current_task: asyncio.Task | None = None
+current_requester_id: int | None = None
+current_cancel_requested = False
 states: dict[int, dict] = {}       # user_id -> {"flow": ..., ...}
 sessions: dict[int, str] = {}      # user_id -> raw session token (memory only)
 
@@ -124,6 +127,7 @@ async def delete_quietly(message: Message) -> None:
 # ---------- download job ----------
 async def run_job(url: str, status_msg: Message) -> None:
     last_edit = 0.0
+    stored = False
 
     async def progress(text: str) -> None:
         nonlocal last_edit
@@ -148,16 +152,39 @@ async def run_job(url: str, status_msg: Message) -> None:
 
         uploader = TelegramUploader(app, cfg.storage_chat_id)
         file_id = await process_local_file(src, url, cfg, db, uploader, progress)
+        stored = True
         row = db.get_file(file_id)
+        joiner_note = ""
+        if len(db.get_parts(file_id)) > 1:
+            await status_msg.edit_text(
+                "All parts are stored in Telegram. Sending the joiner tools...")
+            try:
+                await send_joiner_files(status_msg.chat.id)
+            except Exception:
+                log.exception("Could not send joiner tools after multipart upload")
+                joiner_note = (
+                    "\nCould not send the joiner tools automatically. "
+                    "Use /export to retry.")
+            else:
+                joiner_note = (
+                    "\nJoiner tools are attached below. Export all parts and "
+                    "manifest.json, put everything in one folder, and run "
+                    "join_setup.bat on Windows.")
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("Export parts", callback_data=f"export:{file_id}")
         ]])
         await status_msg.edit_text(
             f"Stored in Telegram as parts, server storage released.\n"
-            f"{file_line(row)}", reply_markup=keyboard)
+            f"{file_line(row)}\nTap Export parts to receive every part and "
+            f"the manifest.{joiner_note}", reply_markup=keyboard)
     except asyncio.CancelledError:
         shutil.rmtree(job_dir, ignore_errors=True)
-        await status_msg.edit_text("Cancelled. Temporary files released.")
+        if stored:
+            await status_msg.edit_text(
+                "File is already stored in Telegram. Cancelled the remaining "
+                "joiner delivery; use Export parts to retrieve it.")
+        else:
+            await status_msg.edit_text("Cancelled. Temporary files released.")
         raise
     except Exception as exc:
         log.exception("job failed")
@@ -166,11 +193,14 @@ async def run_job(url: str, status_msg: Message) -> None:
 
 
 async def queue_worker() -> None:
-    global current_task
+    global current_task, current_requester_id, current_cancel_requested
     while True:
-        url, status_msg = await job_queue.get()
+        job = await job_queue.get()
+        current_requester_id = job.requester_id
+        current_cancel_requested = False
         try:
-            current_task = asyncio.create_task(run_job(url, status_msg))
+            current_task = asyncio.create_task(
+                run_job(job.url, job.status_message))
             await current_task
         except asyncio.CancelledError:
             pass
@@ -178,6 +208,8 @@ async def queue_worker() -> None:
             log.exception("queue worker error")
         finally:
             current_task = None
+            current_requester_id = None
+            current_cancel_requested = False
             job_queue.task_done()
 
 
@@ -201,6 +233,7 @@ async def cmd_help(_, message: Message) -> None:
         "Download Manager Bot\n\n"
         "Send a download link, or:\n"
         "/download <link> - download, virus scan, split parts, push to Telegram\n"
+        "/stop - cancel your active and queued downloads\n"
         "/list - stored files\n"
         "/search <name> - search storage\n"
         "/export <id> - parts (part001, part002...) + manifest + joiner\n"
@@ -234,7 +267,8 @@ async def cmd_id(_, message: Message) -> None:
 
 
 async def enqueue(url: str, message: Message) -> None:
-    if not is_approved(message):
+    requester = message.from_user
+    if not requester or not is_approved(message):
         await message.reply_text("No access yet. Send /start and request access.")
         return
     try:
@@ -244,7 +278,7 @@ async def enqueue(url: str, message: Message) -> None:
         return
     status = await message.reply_text(
         f"Queued (position {job_queue.qsize() + 1}): {url}")
-    await job_queue.put((url, status))
+    await job_queue.put(DownloadJob(url, status, requester.id))
 
 
 @app.on_message(filters.command("download"))
@@ -254,6 +288,38 @@ async def cmd_download(_, message: Message) -> None:
         await message.reply_text("Usage: /download <link>")
         return
     await enqueue(parts[1].strip(), message)
+
+
+@app.on_message(filters.command("stop"))
+async def cmd_stop(_, message: Message) -> None:
+    global current_cancel_requested
+    requester = message.from_user
+    if not requester:
+        return
+
+    queued_jobs = remove_queued_jobs_for_requester(job_queue, requester.id)
+    active_job = (
+        current_task is not None and current_requester_id == requester.id
+    )
+    if active_job and not current_cancel_requested:
+        current_cancel_requested = True
+        current_task.cancel()
+
+    for job in queued_jobs:
+        try:
+            await job.status_message.edit_text("Cancelled by you before it started.")
+        except Exception as exc:
+            log.warning("Could not update cancelled job message: %s", exc)
+
+    if not active_job and not queued_jobs:
+        await message.reply_text("You have no active or queued downloads.")
+        return
+    actions = []
+    if active_job:
+        actions.append("stopping your active job")
+    if queued_jobs:
+        actions.append(f"cancelled {len(queued_jobs)} queued job(s)")
+    await message.reply_text("Done: " + " and ".join(actions) + ".")
 
 
 @app.on_message(filters.command("list"))
@@ -284,6 +350,11 @@ async def do_export(chat_id: int, file_id: int) -> None:
         await app.send_message(chat_id, f"No completed file #{file_id}.")
         return
     parts = db.get_parts(file_id)
+    try:
+        await send_joiner_files(chat_id)
+    except Exception as exc:
+        log.exception("Could not send joiner files during export")
+        await app.send_message(chat_id, f"Joiner files could not be sent: {exc}")
     await app.send_message(
         chat_id,
         f"Export #{file_id}: {row['name']} ({human_size(row['size'])}, "
@@ -304,10 +375,14 @@ async def do_export(chat_id: int, file_id: int) -> None:
                                  encoding="utf-8")
         await app.send_document(chat_id, str(manifest_path),
                                 caption="manifest.json (part index + hashes)")
-        for name in ("join_setup.py", "join_setup.bat", "part_manager.py"):
-            path = Path(__file__).parent / name
-            if path.is_file():
-                await app.send_document(chat_id, str(path), caption=name)
+
+
+async def send_joiner_files(chat_id: int) -> None:
+    for name in ("join_setup.py", "join_setup.bat", "part_manager.py"):
+        path = Path(__file__).parent / name
+        if not path.is_file():
+            raise FileNotFoundError(f"Required joiner file is missing: {path}")
+        await app.send_document(chat_id, str(path), caption=name)
 
 
 @app.on_message(filters.command("export"))
