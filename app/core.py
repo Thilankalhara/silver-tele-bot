@@ -451,7 +451,7 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
             while proc.returncode is None:
-                await asyncio.sleep(3)
+                await asyncio.sleep(1.5)
                 if dest.exists():
                     done = dest.stat().st_size
                     bar = progress_bar(done, total)
@@ -468,6 +468,9 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
             proc.kill()
             raise
         if proc.returncode == 0 and dest.exists():
+            size_now = dest.stat().st_size
+            bar = progress_bar(size_now, total or size_now)
+            await progress(f"Downloaded {filename}\n{bar}\n{human_size(size_now)}")
             return dest
         aria2_err = stdout_data.decode(errors="ignore").strip()[-300:] if stdout_data else f"exit {proc.returncode}"
         for p in (dest, dest_dir / f"{filename}.aria2"):
@@ -553,8 +556,8 @@ async def process_local_file(src: Path, source_url: str, cfg: Config, db: Databa
                     part_path.unlink(missing_ok=True)  # auto-release this part
                     async with lock:
                         uploaded += 1
-                        await progress(f"Uploaded part {uploaded}/{total_parts} "
-                                       f"to Telegram, local part released.")
+                        bar = progress_bar(uploaded, total_parts)
+                        await progress(f"Uploading {src.name}\n{bar}\nPart {uploaded}/{total_parts} uploaded, local part released.")
                 finally:
                     queue.task_done()
 

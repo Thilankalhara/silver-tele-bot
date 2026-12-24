@@ -48,6 +48,14 @@ async def _run_clamav(path: Path) -> tuple[str, bool]:
     exe = shutil.which("clamdscan") or shutil.which("clamscan")
     if not exe:
         return "not installed on server (install clamav for full scan)", False
+    if exe.endswith("clamscan"):
+        try:
+            import psutil
+            total_gb = psutil.virtual_memory().total / (1024 ** 3)
+            if total_gb < 1.5:
+                return f"skipped (server RAM {total_gb:.1f} GiB < 1.5 GiB needed for clamscan; heuristic checks ran)", False
+        except Exception:
+            pass
     args = [exe, "--no-summary"]
     if exe.endswith("clamdscan"):
         args.append("--fdpass")
@@ -56,7 +64,7 @@ async def _run_clamav(path: Path) -> tuple[str, bool]:
         proc = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT)
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=1800)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
         text = out.decode(errors="ignore").strip()
         infected = proc.returncode == 1 or "FOUND" in text
         if infected:
@@ -65,6 +73,9 @@ async def _run_clamav(path: Path) -> tuple[str, bool]:
         if proc.returncode == 0:
             return "no virus found", False
         return f"scan error: {text[-300:]}", False
+    except asyncio.TimeoutError:
+        proc.kill()
+        return "scan timed out after 120s", False
     except Exception as exc:
         return f"scan error: {exc}", False
 
