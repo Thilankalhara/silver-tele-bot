@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable, Optional, Protocol
 from urllib.parse import unquote, urlparse
 
 CHUNK = 8 * 1024 * 1024
+DOWNLOAD_CHUNK = 1024 * 1024
 DatabaseRow = sqlite3.Row | dict[str, Any]
 
 
@@ -96,7 +97,8 @@ def human_size(n: float) -> str:
 
 def progress_bar(done: int, total: int, width: int = 16) -> str:
     if total <= 0:
-        return f"[{'░' * width}]"
+        position = (done // DOWNLOAD_CHUNK) % width
+        return f"[{'░' * position}█{'░' * (width - position - 1)}] ?"
     ratio = max(0.0, min(1.0, done / total))
     filled = int(round(ratio * width))
     pct = int(ratio * 100)
@@ -420,6 +422,7 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
     dest_dir.mkdir(parents=True, exist_ok=True)
     filename = filename_from_url(url)
     total = 0
+    await progress(f"Downloading {filename}\n{progress_bar(0, total)}\n0 B")
     try:
         import httpx
         async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
@@ -498,9 +501,13 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
                     dest = dest_dir / filename
                 if not total:
                     total = int(resp.headers.get("content-length") or 0)
+                await progress(
+                    f"Downloading {filename}\n{progress_bar(0, total)}\n0 B"
+                    + (f" / {human_size(total)}" if total else "")
+                )
                 done = 0
                 with dest.open("wb") as out:
-                    async for data in resp.aiter_bytes(CHUNK):
+                    async for data in resp.aiter_bytes(DOWNLOAD_CHUNK):
                         out.write(data)
                         done += len(data)
                         bar = progress_bar(done, total)

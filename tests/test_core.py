@@ -5,7 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "app"))
 
-from core import Config, Database, process_local_file, sanitize_filename, validate_url
+from core import (Config, Database, process_local_file, progress_bar,
+                 sanitize_filename, validate_url)
 
 
 class FakeUploader:
@@ -33,6 +34,14 @@ def test_validate_and_sanitize():
         except ValueError:
             pass
     assert sanitize_filename("../a/b:c.iso") == "a_b_c.iso"
+
+
+def test_unknown_size_progress_bar_shows_download_activity():
+    initial = progress_bar(0, 0)
+    after_one_chunk = progress_bar(1024 * 1024, 0)
+
+    assert initial != after_one_chunk
+    assert initial.endswith("] ?")
 
 
 def test_pipeline_split_upload_auto_release(tmp_path):

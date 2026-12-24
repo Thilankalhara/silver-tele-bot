@@ -133,8 +133,8 @@ async def run_job(url: str, status_msg: Message) -> None:
         last_edit = now
         try:
             await status_msg.edit_text(text)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Could not update download progress message: %s", exc)
 
     existing = db.find_by_url(url)
     if existing:
