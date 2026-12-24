@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run inside a bot folder before `git push`:  python3 check_before_push.py
+"""Run from the repository root before `git push`:  python scripts/check_before_push.py
 Stops you if a real secret or .env is about to go to GitHub. Prints no secret values."""
 import re, subprocess, sys
 from pathlib import Path
-root = Path.cwd()
+root = Path(__file__).resolve().parent.parent
 problems = []
 patterns = {
  "Telegram bot token": re.compile(r"\b\d{8,}:[A-Za-z0-9_-]{30,}\b"),

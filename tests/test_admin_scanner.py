@@ -3,7 +3,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent.parent / "app"))
 
 from auth import (generate_master_token, generate_totp_secret, hash_password,
                   hash_token, totp_code, verify_master_token, verify_password,

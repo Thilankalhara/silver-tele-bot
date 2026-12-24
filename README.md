@@ -14,6 +14,17 @@ Download files from HTTP/HTTPS links, scan them, split large files into Telegram
 
 Other features include an approval-based access list, admin dashboard, optional authenticator MFA, duplicate detection, and a SQLite index.
 
+## Repository layout
+
+```text
+app/       Bot runtime, scanning, auth, splitting, and join helper
+deploy/    Colab deployment notebooks
+scripts/   Maintenance and pre-push checks
+tests/     Automated tests
+```
+
+Docker and project configuration files, this README, and the license remain at the repository root.
+
 ## Requirements
 
 - Python 3.10+ and pip, or Docker with Docker Compose
@@ -81,7 +92,7 @@ Then install dependencies, create and edit `.env` as described above, and run:
 
 ```bash
 python -m pip install -r requirements.txt
-python bot.py
+python app/bot.py
 ```
 
 ## Configuration
@@ -144,9 +155,11 @@ The joiner checks part sizes and SHA-256 hashes, then verifies the rebuilt file 
 
 ## Deployment notes
 
-For a persistent 24/7 service, a VPS with Docker and persistent disk is the recommended deployment target for this project's current storage model. The `deploy_colab.ipynb` notebook deploys this public repository over SSH to a VPS you control. The VPS must already have Git, Docker Engine, and the Docker Compose plugin installed, and the SSH user must be allowed to run Docker. The notebook verifies a host-key fingerprint before sending SSH credentials, checks remote command exit codes, and sends `.env` directly to the VPS with owner-only permissions. You will need VPS SSH credentials and a host fingerprint in addition to your Telegram credentials.
+For a persistent 24/7 service, a VPS with Docker and persistent disk is the recommended deployment target for this project's current storage model. The [`deploy/deploy_colab.ipynb`](deploy/deploy_colab.ipynb) notebook deploys this public repository over SSH to a VPS you control. The VPS must already have Git, Docker Engine, and the Docker Compose plugin installed, and the SSH user must be allowed to run Docker. The notebook verifies a host-key fingerprint before sending SSH credentials, checks remote command exit codes, and sends `.env` directly to the VPS with owner-only permissions. You will need VPS SSH credentials and a host fingerprint in addition to your Telegram credentials.
 
 The notebook supports VPS deployment over SSH only; it does not deploy to Heroku, Railway, Azure, or Render. Heroku's ephemeral filesystem is not suitable for this app's local SQLite catalog and job files without additional persistent storage and application changes. Do not rely on an untested one-click deployment path. Google Colab is temporary and is not suitable for always-on operation.
+
+[`deploy/deploy_any_bot_colab.ipynb`](deploy/deploy_any_bot_colab.ipynb) is a separate generic notebook for other projects.
 
 ## Development and tests
 

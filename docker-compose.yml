@@ -6,5 +6,5 @@ services:
     env_file: .env
     mem_limit: 1024m
     volumes:
-      - ./data:/app/data
-      - ./work:/app/work
+      - ./data:/app/app/data
+      - ./work:/app/app/work
