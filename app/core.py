@@ -454,9 +454,25 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
             "--user-agent=Mozilla/5.0",
             "--summary-interval=0", "-d", str(dest_dir), "-o", filename, url,
         ]
-        await progress(f"Downloading {filename}...")
+        await progress(
+            f"Downloading {filename}\n{progress_bar(0, total)}\n0 B"
+            + (f" / {human_size(total)}" if total else "")
+        )
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        tail_chunks: list[bytes] = []
+
+        async def _drain_stdout() -> None:
+            assert proc.stdout is not None
+            while True:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                tail_chunks.append(chunk)
+                if len(tail_chunks) > 16:
+                    tail_chunks.pop(0)
+
+        drain_task = asyncio.create_task(_drain_stdout())
         try:
             while proc.returncode is None:
                 await asyncio.sleep(2)
@@ -471,15 +487,17 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
                     await asyncio.wait_for(proc.wait(), timeout=0.1)
                 except asyncio.TimeoutError:
                     pass
-            stdout_data, _ = await proc.communicate()
+            await drain_task
         except asyncio.CancelledError:
             proc.kill()
+            drain_task.cancel()
             raise
         if proc.returncode == 0 and dest.exists():
             size_now = dest.stat().st_size
             bar = progress_bar(size_now, total or size_now)
             await progress(f"Downloaded {filename}\n{bar}\n{human_size(size_now)}")
             return dest
+        stdout_data = b"".join(tail_chunks)
         aria2_err = stdout_data.decode(errors="ignore").strip()[-300:] if stdout_data else f"exit {proc.returncode}"
         for p in (dest, dest_dir / f"{filename}.aria2"):
             if p.exists():
