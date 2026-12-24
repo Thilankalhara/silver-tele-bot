@@ -190,6 +190,7 @@ async def queue_worker() -> None:
 # ---------- user commands ----------
 @app.on_message(filters.command(["start", "help"]))
 async def cmd_help(_, message: Message) -> None:
+    log.info("Received /start or /help from user %s", message.from_user.id if message.from_user else None)
     row = get_or_create_user(message)
     if row and row["status"] == "banned":
         await message.reply_text("You are banned from this bot.")
@@ -232,6 +233,7 @@ async def cb_access_request(_, query) -> None:
 
 @app.on_message(filters.command("id"))
 async def cmd_id(_, message: Message) -> None:
+    log.info("Received /id from user %s", message.from_user.id if message.from_user else None)
     await message.reply_text(
         f"Your user ID: {message.from_user.id if message.from_user else '?'}\n"
         f"This chat ID: {message.chat.id}")
