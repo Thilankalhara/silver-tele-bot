@@ -191,6 +191,8 @@ def deploy_heroku(app_name: str, api_key: str, config_vars: dict[str, str],
             "GIT_TERMINAL_PROMPT": "0",
             "HEROKU_API_KEY": api_key,
         })
+        if (checkout / ".git" / "shallow").is_file():
+            _git_run(["git", "fetch", "--unshallow"], checkout, git_env, secrets=[api_key])
         _git_run(
             ["git", "remote", "add", "heroku",
              f"https://git.heroku.com/{app_name}.git"],
