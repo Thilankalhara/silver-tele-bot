@@ -144,9 +144,9 @@ The joiner checks part sizes and SHA-256 hashes, then verifies the rebuilt file 
 
 ## Deployment notes
 
-For a persistent 24/7 service, a VPS with Docker and persistent disk is the recommended deployment target for this project's current storage model. The `deploy_colab.ipynb` notebook can help prepare configuration and deploy over SSH to a server you control. Review notebook code before entering credentials; do not publish a notebook containing secrets.
+For a persistent 24/7 service, a VPS with Docker and persistent disk is the recommended deployment target for this project's current storage model. The `deploy_colab.ipynb` notebook deploys this public repository over SSH to a VPS you control. The VPS must already have Git, Docker Engine, and the Docker Compose plugin installed, and the SSH user must be allowed to run Docker. The notebook verifies a host-key fingerprint before sending SSH credentials, checks remote command exit codes, and sends `.env` directly to the VPS with owner-only permissions. You will need VPS SSH credentials and a host fingerprint in addition to your Telegram credentials.
 
-The notebook does **not** automatically deploy to Heroku, Railway, Azure, or Render; for those providers it prints manual guidance. Heroku's ephemeral filesystem is not suitable for this app's local SQLite catalog and job files without additional persistent storage and application changes. Do not rely on an untested one-click deployment path. Google Colab is temporary and is not suitable for always-on operation.
+The notebook supports VPS deployment over SSH only; it does not deploy to Heroku, Railway, Azure, or Render. Heroku's ephemeral filesystem is not suitable for this app's local SQLite catalog and job files without additional persistent storage and application changes. Do not rely on an untested one-click deployment path. Google Colab is temporary and is not suitable for always-on operation.
 
 ## Development and tests
 
