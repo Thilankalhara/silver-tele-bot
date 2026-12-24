@@ -22,7 +22,12 @@ import time
 from pathlib import Path
 
 from pyrogram import Client, filters
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from auth import (generate_totp_secret, hash_password, hash_token, totp_uri,
                   verify_master_token, verify_password, verify_totp)
@@ -48,6 +53,19 @@ app = Client(
     session_string=cfg.session_string or None,
     workdir="data",
 )
+
+BOT_COMMANDS = [
+    BotCommand("start", "Start the bot"),
+    BotCommand("help", "Show bot help"),
+    BotCommand("id", "Show your Telegram IDs"),
+    BotCommand("download", "Download a URL to Telegram storage"),
+    BotCommand("stop", "Cancel your active and queued downloads"),
+    BotCommand("list", "List stored files"),
+    BotCommand("search", "Search stored files"),
+    BotCommand("export", "Export file parts and joiner"),
+    BotCommand("status", "Show queue and disk status"),
+    BotCommand("admin", "Open the admin dashboard"),
+]
 
 job_queue: asyncio.Queue[DownloadJob] = asyncio.Queue()
 current_task: asyncio.Task | None = None
@@ -707,11 +725,16 @@ async def text_handler(_, message: Message) -> None:
 
 
 async def main() -> None:
-    worker = asyncio.create_task(queue_worker())
     await app.start()
-    me = await app.get_me()
-    log.info("Bot started as @%s, storage chat %s", me.username, cfg.storage_chat_id)
+    worker = asyncio.create_task(queue_worker())
     try:
+        me = await app.get_me()
+        if cfg.bot_token:
+            await app.set_bot_commands(BOT_COMMANDS)
+            log.info("Telegram slash-command menu configured")
+        else:
+            log.info("Skipping slash-command menu setup for user-session mode")
+        log.info("Bot started as @%s, storage chat %s", me.username, cfg.storage_chat_id)
         await asyncio.Event().wait()
     finally:
         worker.cancel()

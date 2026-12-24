@@ -131,6 +131,8 @@ Review `.env.example` for the complete template. The Docker Compose configuratio
 | `/status` | Show queue and disk status |
 | `/admin` | Admin login and dashboard |
 
+Bot-token sessions register this command list with Telegram at startup. User-session mode cannot configure the slash-command menu.
+
 New users must request access and be approved. Admin commands include `/admin users`, `/admin approve <id>`, `/admin ban <id>`, `/admin unban <id>`, `/admin remove <id>`, `/admin promote <id>`, `/admin demote <id>`, `/admin changepassword`, `/admin mfa`, and `/admin logout`. Only the owner can promote or demote admins.
 
 On first admin login, send a password of at least eight characters when prompted. Admin password and MFA messages are deleted where Telegram permits; do not assume message deletion removes all copies or notifications. Set up MFA with `/admin mfa` and store the authenticator recovery information safely.
