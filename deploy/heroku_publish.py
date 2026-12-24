@@ -123,7 +123,7 @@ def _git_run(args: list[str], repo_path: Path, env: dict[str, str],
         raise RuntimeError("Heroku Git deployment timed out; check the app's Activity page before retrying.") from None
     if result.returncode:
         detail = _redact((result.stderr or result.stdout or "").strip(), secrets or [])
-        suffix = f": {detail[:400]}" if detail else ""
+        suffix = f": {detail[-1500:]}" if detail else ""
         raise RuntimeError(
             f"Heroku Git command failed with exit code {result.returncode}; "
             f"check the app stack, API-key access, and Heroku Activity page{suffix}"
