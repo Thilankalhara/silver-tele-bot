@@ -451,7 +451,7 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         try:
             while proc.returncode is None:
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(2)
                 if dest.exists():
                     done = dest.stat().st_size
                     bar = progress_bar(done, total)
@@ -556,6 +556,8 @@ async def process_local_file(src: Path, source_url: str, cfg: Config, db: Databa
                     part_path.unlink(missing_ok=True)  # auto-release this part
                     async with lock:
                         uploaded += 1
+                        await progress(f"Uploaded part {uploaded}/{total_parts} "
+                                       f"to Telegram, local part released.")
                         bar = progress_bar(uploaded, total_parts)
                         await progress(f"Uploading {src.name}\n{bar}\nPart {uploaded}/{total_parts} uploaded, local part released.")
                 finally:
