@@ -1,0 +1,162 @@
+# Telegram Download Manager Bot
+
+Download files from HTTP/HTTPS links, scan them, split large files into Telegram-sized parts, and store the parts in a private Telegram channel. Users can export the parts and rebuild the original file with SHA-256 verification.
+
+> **Important:** This project is intended for links and files you have permission to download and share. A virus scan is not a guarantee that a file is safe. Review the report and only run files from sources you trust.
+
+## What it does
+
+1. An approved user sends `/download <url>` (or sends a plain HTTP/HTTPS URL).
+2. The bot downloads the file to its server and scans it before upload.
+3. The file is divided into parts (1,900 MiB by default) and uploaded to a private Telegram storage channel.
+4. After the parts and manifest are uploaded, the bot removes the local job files.
+5. A user exports the parts and runs the included joiner to reconstruct and verify the original file.
+
+Other features include an approval-based access list, admin dashboard, optional authenticator MFA, duplicate detection, and a SQLite index.
+
+## Requirements
+
+- Python 3.10+ and pip, or Docker with Docker Compose
+- Telegram API ID and API hash from [my.telegram.org](https://my.telegram.org)
+- A Telegram bot token from [@BotFather](https://t.me/BotFather)
+- A private Telegram channel where the bot is an administrator with permission to post
+- A server with sufficient **disk space**: allow space for the original download, in-progress parts, and a safety reserve. The default reserve is 5 GiB. Large jobs can require substantially more than 5 GiB free.
+- ClamAV for antivirus scanning. The provided Docker image installs it; other installation methods may report scans as unknown if ClamAV is unavailable.
+
+## Quick start with Docker
+
+Clone the repository and enter its folder:
+
+```bash
+git clone https://github.com/Thilankalhara/silver-tele-bot.git
+cd silver-tele-bot
+```
+
+Create your private environment file from the template:
+
+```bash
+cp .env.example .env
+```
+
+On Windows PowerShell, use:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env` and fill in `API_ID`, `API_HASH`, `BOT_TOKEN`, `OWNER_ID`, and `STORAGE_CHAT_ID`. Do not paste real credentials into source code, documentation, or notebook cells.
+
+Get your numeric user ID from a Telegram ID utility you trust. For a private channel, its numeric chat ID is typically `-100` followed by the channel ID shown in a private message link (`https://t.me/c/<channel_id>/<message_id>`). Verify the ID before starting the bot.
+
+Start and inspect the service:
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+The Compose file mounts `data/` and `work/` on the host. Back up `data/` to preserve the SQLite catalog and admin state. Keep `.env`, Telegram tokens, API credentials, and session strings private; never commit them.
+
+## Run without Docker
+
+Install the requirements and [aria2](https://aria2.github.io/) for segmented downloads. Install ClamAV if you want antivirus scanning on this setup.
+
+```bash
+python -m venv .venv
+```
+
+Activate the environment:
+
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
+```
+
+```bash
+# Linux/macOS
+source .venv/bin/activate
+```
+
+Then install dependencies, create and edit `.env` as described above, and run:
+
+```bash
+python -m pip install -r requirements.txt
+python bot.py
+```
+
+## Configuration
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `API_ID`, `API_HASH` | Yes | — | Telegram application credentials |
+| `BOT_TOKEN` | One of these | — | Bot token from BotFather |
+| `SESSION_STRING` | One of these | — | Optional Pyrogram user session; treat as a password |
+| `OWNER_ID` | Yes | — | Numeric Telegram user ID for the owner |
+| `STORAGE_CHAT_ID` | Yes | — | Private channel ID where uploaded parts are stored |
+| `PART_MIB` | No | `1900` | Part size in MiB; use `3900` only with an eligible Premium user session |
+| `UPLOAD_WORKERS` | No | `2` | Parallel upload workers (clamped to 1–4) |
+| `ARIA2_CONNECTIONS` | No | `16` | Per-download aria2 connections (clamped to 1–32) |
+| `MIN_FREE_GB` | No | `5` | Free-space reserve required in addition to the reported download size |
+| `WORK_DIR` | No | `work` | Temporary download and job directory |
+| `DB_PATH` | No | `data/index.db` | SQLite catalog path |
+| `VIRUS_SCAN` | No | `1` | Set to `0`, `false`, or `no` to disable scanning (not recommended) |
+| `MASTER_TOKEN_HASH` | No | — | SHA-256 hash used for owner admin recovery; keep the token itself offline |
+| `ADMIN_SESSION_HOURS` | No | `12` | Admin login session lifetime |
+
+Review `.env.example` for the complete template. The Docker Compose configuration has a 1 GiB memory limit by default; adjust it to match your server and workload. More upload workers can increase network and disk usage.
+
+## Telegram commands
+
+| Command | Description |
+| --- | --- |
+| `/start` | Show help or request access |
+| `/id` | Show the sender's Telegram user ID and current chat ID |
+| `/download <url>` | Queue a download |
+| `/list` | List completed files |
+| `/search <name>` | Search the completed-file catalog |
+| `/export <id>` | Send the stored parts, manifest, and joiner |
+| `/status` | Show queue and disk status |
+| `/admin` | Admin login and dashboard |
+
+New users must request access and be approved. Admin commands include `/admin users`, `/admin approve <id>`, `/admin ban <id>`, `/admin unban <id>`, `/admin remove <id>`, `/admin promote <id>`, `/admin demote <id>`, `/admin changepassword`, `/admin mfa`, and `/admin logout`. Only the owner can promote or demote admins.
+
+On first admin login, send a password of at least eight characters when prompted. Admin password and MFA messages are deleted where Telegram permits; do not assume message deletion removes all copies or notifications. Set up MFA with `/admin mfa` and store the authenticator recovery information safely.
+
+## Export and rebuild a file
+
+Use `/export <id>` and download all parts, `manifest.json`, and the joiner files into the **same folder**. On Windows, run `join_setup.bat`; on a system with Python, run:
+
+```bash
+python join_setup.py
+```
+
+The joiner checks part sizes and SHA-256 hashes, then verifies the rebuilt file against the original hash. Reassembling an executable or archive does not make it safe to run or extract.
+
+## Scanning and security notes
+
+- The bot sends a scan report before upload. An infected verdict blocks upload; suspicious or unknown verdicts do not currently require user confirmation before upload.
+- ClamAV signatures and availability depend on the host. A clean result is not proof that a file is harmless; do not run untrusted files.
+- Link validation blocks some localhost and private IP addresses, but redirects and DNS rebinding require additional protection. Run this bot only for trusted users and do not treat it as a safe public URL-fetching service.
+- Keep the storage channel private. Anyone who can access it may be able to retrieve stored files.
+- Keep `.env`, bot tokens, API credentials, `SESSION_STRING`, admin recovery tokens, and database backups private. Rotate credentials immediately if exposed.
+- The SQLite database and temporary work directories are local to the host. Persist and back up `data/`; protect it because it contains user and admin state.
+- Telegram storage is not a backup. Keep another copy of files that matter.
+
+## Deployment notes
+
+For a persistent 24/7 service, a VPS with Docker and persistent disk is the recommended deployment target for this project's current storage model. The `deploy_colab.ipynb` notebook can help prepare configuration and deploy over SSH to a server you control. Review notebook code before entering credentials; do not publish a notebook containing secrets.
+
+The notebook does **not** automatically deploy to Heroku, Railway, Azure, or Render; for those providers it prints manual guidance. Heroku's ephemeral filesystem is not suitable for this app's local SQLite catalog and job files without additional persistent storage and application changes. Do not rely on an untested one-click deployment path. Google Colab is temporary and is not suitable for always-on operation.
+
+## Development and tests
+
+Run the test suite from the repository directory:
+
+```bash
+python -m pip install pytest
+python -m pytest tests -q
+```
+
+## License
+
+This project is distributed under the MIT License. See [LICENSE](LICENSE).

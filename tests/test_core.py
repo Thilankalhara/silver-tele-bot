@@ -1,0 +1,76 @@
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from core import Config, Database, process_local_file, sanitize_filename, validate_url
+
+
+class FakeUploader:
+    def __init__(self):
+        self.uploads = []
+
+    async def upload_part(self, path: Path, caption: str) -> dict:
+        self.uploads.append((path.name, path.stat().st_size, caption))
+        return {"file_id": f"fid-{len(self.uploads)}",
+                "message_id": 1000 + len(self.uploads), "chat_id": -100123}
+
+
+def make_cfg(tmp: Path) -> Config:
+    return Config(api_id=1, api_hash="x", bot_token="t", owner_id=1,
+                  storage_chat_id=-100123, work_dir=tmp / "work",
+                  db_path=tmp / "index.db", part_mib=1, upload_workers=2)
+
+
+def test_validate_and_sanitize():
+    assert validate_url("https://example.com/setup.iso").endswith("setup.iso")
+    for bad in ("ftp://example.com/x", "http://127.0.0.1/x", "http://192.168.1.1/x"):
+        try:
+            validate_url(bad)
+            raise AssertionError(f"should block {bad}")
+        except ValueError:
+            pass
+    assert sanitize_filename("../a/b:c.iso") == "a_b_c.iso"
+
+
+def test_pipeline_split_upload_auto_release(tmp_path):
+    cfg = make_cfg(tmp_path)
+    db = Database(cfg.db_path)
+    job = tmp_path / "job"
+    job.mkdir()
+    src = job / "setup.bin"
+    src.write_bytes(os.urandom(2_600_000))  # 3 parts at 1 MiB
+    uploader = FakeUploader()
+
+    file_id = asyncio.run(process_local_file(src, "https://example.com/setup.bin",
+                                             cfg, db, uploader))
+    row = db.get_file(file_id)
+    assert row["status"] == "completed"
+    assert len(db.get_parts(file_id)) == 3
+    assert all(p["tg_file_id"] for p in db.get_parts(file_id))
+    # Auto-release: original, parts, and job folder are gone.
+    assert not src.exists()
+    assert not job.exists()
+    # 3 parts + manifest uploaded.
+    assert len(uploader.uploads) == 4
+    manifest = db.manifest(file_id)
+    assert manifest["original_name"] == "setup.bin"
+    assert len(manifest["parts"]) == 3
+
+
+def test_duplicate_hash_releases_local_copy(tmp_path):
+    cfg = make_cfg(tmp_path)
+    db = Database(cfg.db_path)
+    data = os.urandom(100_000)
+    ids = []
+    for name in ("a.bin", "b.bin"):
+        job = tmp_path / name
+        job.mkdir()
+        src = job / name
+        src.write_bytes(data)
+        ids.append(asyncio.run(process_local_file(
+            src, f"https://example.com/{name}", cfg, db, FakeUploader())))
+        assert not src.exists()
+    assert ids[0] == ids[1]  # second one detected as duplicate

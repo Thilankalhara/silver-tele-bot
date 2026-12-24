@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""Telegram Download Manager Bot with admin system.
+
+User sends URL -> server downloads -> virus scan report first ->
+split into parts (part001, part002, ...) -> parallel upload to
+Telegram storage -> auto-release server storage. Export resends
+parts + manifest + joiner; exe/zip/video/anything is rebuilt exact.
+
+Admin: /admin login (password + optional TOTP MFA), master-token
+recovery for the owner, dashboard with resources, user access
+approve/ban/remove (owner can never be banned/removed).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import secrets
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+from pyrogram import Client, filters
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from auth import (generate_totp_secret, hash_password, hash_token, totp_uri,
+                  verify_master_token, verify_password, verify_totp)
+from core import (Config, Database, download_url, human_size,
+                  process_local_file, validate_url)
+from scanner import scan_file
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("download-manager")
+
+cfg = Config.from_env()
+cfg.work_dir.mkdir(parents=True, exist_ok=True)
+Path("data").mkdir(exist_ok=True)
+db = Database(cfg.db_path)
+db.ensure_owner(cfg.owner_id)
+
+app = Client(
+    "download_manager",
+    api_id=cfg.api_id,
+    api_hash=cfg.api_hash,
+    bot_token=cfg.bot_token or None,
+    session_string=cfg.session_string or None,
+    workdir="data",
+)
+
+job_queue: asyncio.Queue = asyncio.Queue()
+current_task: asyncio.Task | None = None
+states: dict[int, dict] = {}       # user_id -> {"flow": ..., ...}
+sessions: dict[int, str] = {}      # user_id -> raw session token (memory only)
+
+
+class TelegramUploader:
+    def __init__(self, client: Client, chat_id: int):
+        self.client = client
+        self.chat_id = chat_id
+
+    async def upload_part(self, path: Path, caption: str) -> dict:
+        msg = await self.client.send_document(
+            self.chat_id, document=str(path), caption=caption,
+            force_document=True)
+        return {"file_id": msg.document.file_id, "message_id": msg.id,
+                "chat_id": self.chat_id}
+
+
+# ---------- access helpers ----------
+def get_or_create_user(message: Message):
+    user = message.from_user
+    if not user:
+        return None
+    row = db.upsert_user(user.id, user.username)
+    if user.id == cfg.owner_id:
+        db.ensure_owner(cfg.owner_id)
+        row = db.get_user(user.id)
+    return row
+
+
+def is_approved(message: Message) -> bool:
+    row = get_or_create_user(message)
+    return bool(row and row["status"] == "approved")
+
+
+def is_admin_user(user_id: int) -> bool:
+    row = db.get_user(user_id)
+    return bool(row and row["role"] in ("owner", "admin")
+                and row["status"] == "approved")
+
+
+def admin_logged_in(user_id: int) -> bool:
+    token = sessions.get(user_id)
+    return bool(token and db.session_user(hash_token(token)) == user_id
+                and is_admin_user(user_id))
+
+
+def start_session(user_id: int) -> None:
+    token = secrets.token_urlsafe(32)
+    sessions[user_id] = token
+    db.create_session(hash_token(token), user_id,
+                      int(time.time() + cfg.admin_session_hours * 3600))
+
+
+def file_line(row) -> str:
+    return (f"#{row['id']} {row['name']} ({human_size(row['size'] or 0)})\n"
+            f"Export: /export {row['id']}")
+
+
+async def delete_quietly(message: Message) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+# ---------- download job ----------
+async def run_job(url: str, status_msg: Message) -> None:
+    last_edit = 0.0
+
+    async def progress(text: str) -> None:
+        nonlocal last_edit
+        now = time.monotonic()
+        if now - last_edit < 4:
+            return
+        last_edit = now
+        try:
+            await status_msg.edit_text(text)
+        except Exception:
+            pass
+
+    existing = db.find_by_url(url)
+    if existing:
+        await status_msg.edit_text(
+            f"Already in Telegram storage:\n{file_line(existing)}")
+        return
+
+    job_dir = Path(tempfile.mkdtemp(prefix="job_", dir=cfg.work_dir))
+    try:
+        src = await download_url(url, job_dir, cfg, progress)
+
+        if cfg.virus_scan:
+            await progress(f"Downloaded {src.name}. Virus scanning first...")
+            report = await scan_file(src)
+            await app.send_message(status_msg.chat.id, report.format(src.name))
+            if report.verdict == "infected":
+                shutil.rmtree(job_dir, ignore_errors=True)
+                await status_msg.edit_text(
+                    "INFECTED file blocked. Not uploaded to Telegram. "
+                    "Server copy deleted (storage released).")
+                return
+
+        uploader = TelegramUploader(app, cfg.storage_chat_id)
+        file_id = await process_local_file(src, url, cfg, db, uploader, progress)
+        row = db.get_file(file_id)
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Export parts", callback_data=f"export:{file_id}")
+        ]])
+        await status_msg.edit_text(
+            f"Stored in Telegram as parts, server storage released.\n"
+            f"{file_line(row)}", reply_markup=keyboard)
+    except asyncio.CancelledError:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        await status_msg.edit_text("Cancelled. Temporary files released.")
+        raise
+    except Exception as exc:
+        log.exception("job failed")
+        await status_msg.edit_text(
+            f"Failed: {exc}\nTemp folder kept for check: {job_dir}")
+
+
+async def queue_worker() -> None:
+    global current_task
+    while True:
+        url, status_msg = await job_queue.get()
+        try:
+            current_task = asyncio.create_task(run_job(url, status_msg))
+            await current_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("queue worker error")
+        finally:
+            current_task = None
+            job_queue.task_done()
+
+
+# ---------- user commands ----------
+@app.on_message(filters.command(["start", "help"]))
+async def cmd_help(_, message: Message) -> None:
+    row = get_or_create_user(message)
+    if row and row["status"] == "banned":
+        await message.reply_text("You are banned from this bot.")
+        return
+    if not row or row["status"] != "approved":
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Request access", callback_data="access:request")
+        ]])
+        await message.reply_text(
+            "This is a private download bot. Request access and an admin "
+            "will approve you.", reply_markup=keyboard)
+        return
+    await message.reply_text(
+        "Download Manager Bot\n\n"
+        "Send a download link, or:\n"
+        "/download <link> - download, virus scan, split parts, push to Telegram\n"
+        "/list - stored files\n"
+        "/search <name> - search storage\n"
+        "/export <id> - parts (part001, part002...) + manifest + joiner\n"
+        "/status - queue + disk\n"
+        "/admin - admin login/dashboard (admins only)\n\n"
+        "Exe, zip, video, anything: export all parts into one folder, "
+        "run the joiner, original file is rebuilt exact.")
+
+
+@app.on_callback_query(filters.regex(r"^access:request$"))
+async def cb_access_request(_, query) -> None:
+    user = query.from_user
+    db.upsert_user(user.id, user.username)
+    await query.answer("Access requested.")
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Approve", callback_data=f"approve:{user.id}"),
+        InlineKeyboardButton("Ban", callback_data=f"ban:{user.id}"),
+    ]])
+    await app.send_message(
+        cfg.owner_id,
+        f"Access request: {user.first_name} (@{user.username or '-'}) "
+        f"id {user.id}", reply_markup=keyboard)
+
+
+@app.on_message(filters.command("id"))
+async def cmd_id(_, message: Message) -> None:
+    await message.reply_text(
+        f"Your user ID: {message.from_user.id if message.from_user else '?'}\n"
+        f"This chat ID: {message.chat.id}")
+
+
+async def enqueue(url: str, message: Message) -> None:
+    if not is_approved(message):
+        await message.reply_text("No access yet. Send /start and request access.")
+        return
+    try:
+        url = validate_url(url)
+    except ValueError as exc:
+        await message.reply_text(str(exc))
+        return
+    status = await message.reply_text(
+        f"Queued (position {job_queue.qsize() + 1}): {url}")
+    await job_queue.put((url, status))
+
+
+@app.on_message(filters.command("download"))
+async def cmd_download(_, message: Message) -> None:
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply_text("Usage: /download <link>")
+        return
+    await enqueue(parts[1].strip(), message)
+
+
+@app.on_message(filters.command("list"))
+async def cmd_list(_, message: Message) -> None:
+    if not is_approved(message):
+        return
+    rows = db.list_files(20)
+    await message.reply_text(
+        "\n\n".join(file_line(r) for r in rows) if rows else "Storage is empty.")
+
+
+@app.on_message(filters.command("search"))
+async def cmd_search(_, message: Message) -> None:
+    if not is_approved(message):
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply_text("Usage: /search <name>")
+        return
+    rows = db.search_files(parts[1].strip())
+    await message.reply_text(
+        "\n\n".join(file_line(r) for r in rows) if rows else "Not found.")
+
+
+async def do_export(chat_id: int, file_id: int) -> None:
+    row = db.get_file(file_id)
+    if not row or row["status"] != "completed":
+        await app.send_message(chat_id, f"No completed file #{file_id}.")
+        return
+    parts = db.get_parts(file_id)
+    await app.send_message(
+        chat_id,
+        f"Export #{file_id}: {row['name']} ({human_size(row['size'])}, "
+        f"{len(parts)} part(s): part001...part{len(parts):03d}).\n"
+        "Download all parts + manifest + joiner into ONE folder, then run "
+        "join_setup.bat (Windows) or join_setup.py. Original file "
+        "(exe/zip/video/anything) is rebuilt and hash-verified.")
+    for part in parts:
+        try:
+            await app.copy_message(chat_id, part["tg_chat_id"],
+                                   part["tg_message_id"])
+        except Exception:
+            await app.send_document(chat_id, part["tg_file_id"],
+                                    caption=part["name"])
+    with tempfile.TemporaryDirectory() as tmp:
+        manifest_path = Path(tmp) / "manifest.json"
+        manifest_path.write_text(json.dumps(db.manifest(file_id), indent=2),
+                                 encoding="utf-8")
+        await app.send_document(chat_id, str(manifest_path),
+                                caption="manifest.json (part index + hashes)")
+        for name in ("join_setup.py", "join_setup.bat", "part_manager.py"):
+            path = Path(__file__).parent / name
+            if path.is_file():
+                await app.send_document(chat_id, str(path), caption=name)
+
+
+@app.on_message(filters.command("export"))
+async def cmd_export(_, message: Message) -> None:
+    if not is_approved(message):
+        return
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.reply_text("Usage: /export <id>  (see /list)")
+        return
+    await do_export(message.chat.id, int(parts[1]))
+
+
+@app.on_callback_query(filters.regex(r"^export:(\d+)$"))
+async def cb_export(_, query) -> None:
+    row = db.get_user(query.from_user.id)
+    if not row or row["status"] != "approved":
+        await query.answer("No access.", show_alert=True)
+        return
+    await query.answer("Exporting parts...")
+    await do_export(query.message.chat.id, int(query.data.split(":")[1]))
+
+
+@app.on_message(filters.command("status"))
+async def cmd_status(_, message: Message) -> None:
+    if not is_approved(message):
+        return
+    usage = shutil.disk_usage(cfg.work_dir)
+    await message.reply_text(
+        f"Current job: {'running' if current_task else 'idle'}\n"
+        f"Queued: {job_queue.qsize()}\n"
+        f"Server disk free: {human_size(usage.free)} / {human_size(usage.total)}")
+
+
+# ---------- admin ----------
+def dashboard_text() -> str:
+    usage = shutil.disk_usage(cfg.work_dir)
+    s = db.stats()
+    users = db.list_users()
+    lines = [
+        "Admin Dashboard",
+        f"Files in Telegram storage: {s['files']} ({s['parts']} parts, "
+        f"{human_size(s['bytes'])})",
+        f"Users: {len(users)} | Approved: "
+        f"{sum(1 for u in users if u['status'] == 'approved')} | "
+        f"Pending: {sum(1 for u in users if u['status'] == 'pending')} | "
+        f"Banned: {sum(1 for u in users if u['status'] == 'banned')}",
+        f"Queue: {job_queue.qsize()} | Current job: "
+        f"{'running' if current_task else 'idle'}",
+        f"Disk free: {human_size(usage.free)} / {human_size(usage.total)}",
+    ]
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        lines.append(f"CPU: {psutil.cpu_percent(interval=0.5):.0f}% | "
+                     f"RAM: {human_size(vm.used)} / {human_size(vm.total)} "
+                     f"({vm.percent:.0f}%)")
+        net = psutil.net_io_counters()
+        lines.append(f"Network total: down {human_size(net.bytes_recv)}, "
+                     f"up {human_size(net.bytes_sent)}")
+    except Exception:
+        lines.append("CPU/RAM: install psutil for resource stats")
+    lines.append(
+        "\nCommands:\n"
+        "/admin users - list users\n"
+        "/admin approve <id> | /admin ban <id> | /admin unban <id>\n"
+        "/admin remove <id> - remove user (owner protected)\n"
+        "/admin promote <id> | /admin demote <id> (owner only)\n"
+        "/admin changepassword - change your admin password\n"
+        "/admin mfa - set up authenticator app (30s code)\n"
+        "/admin logout")
+    return "\n".join(lines)
+
+
+@app.on_message(filters.command("admin"))
+async def cmd_admin(_, message: Message) -> None:
+    user = message.from_user
+    row = get_or_create_user(message)
+    if not row or row["role"] not in ("owner", "admin"):
+        await message.reply_text("Admins only.")
+        return
+    args = message.text.split()[1:]
+    action = args[0].lower() if args else ""
+
+    if action == "logout":
+        sessions.pop(user.id, None)
+        db.delete_sessions(user.id)
+        states.pop(user.id, None)
+        await message.reply_text("Admin logged out.")
+        return
+
+    if not admin_logged_in(user.id):
+        if not row["password_hash"]:
+            states[user.id] = {"flow": "setup_password"}
+            await message.reply_text(
+                "First admin login: send a new admin password "
+                "(min 8 characters). Your message will be deleted.")
+        else:
+            states[user.id] = {"flow": "login_password"}
+            await message.reply_text(
+                "Admin login: send your admin password. "
+                "Your message will be deleted.")
+        return
+
+    # Logged-in admin actions
+    if action in ("", "dashboard"):
+        await message.reply_text(dashboard_text())
+    elif action == "users":
+        lines = []
+        for u in db.list_users():
+            lines.append(f"{u['telegram_id']} @{u['username'] or '-'} "
+                         f"[{u['role']}/{u['status']}]")
+        await message.reply_text("\n".join(lines) or "No users.")
+    elif action in ("approve", "ban", "unban", "remove", "promote", "demote"):
+        if len(args) < 2 or not args[1].lstrip("-").isdigit():
+            await message.reply_text(f"Usage: /admin {action} <user_id>")
+            return
+        target_id = int(args[1])
+        target = db.get_user(target_id)
+        if target_id == cfg.owner_id:
+            await message.reply_text("Owner can never be banned, removed, or demoted.")
+            return
+        if action in ("promote", "demote") and user.id != cfg.owner_id:
+            await message.reply_text("Only the owner can promote/demote admins.")
+            return
+        if target and target["role"] == "admin" and user.id != cfg.owner_id \
+                and action in ("ban", "remove"):
+            await message.reply_text("Only the owner can ban/remove another admin.")
+            return
+        if not target:
+            db.upsert_user(target_id, None)
+            target = db.get_user(target_id)
+        if action == "approve":
+            db.set_user(target_id, status="approved")
+            await message.reply_text(f"Approved user {target_id}.")
+            try:
+                await app.send_message(target_id, "Access approved. Send /start.")
+            except Exception:
+                pass
+        elif action == "ban":
+            db.set_user(target_id, status="banned")
+            db.delete_sessions(target_id)
+            sessions.pop(target_id, None)
+            await message.reply_text(f"Banned user {target_id}.")
+        elif action == "unban":
+            db.set_user(target_id, status="approved")
+            await message.reply_text(f"Unbanned user {target_id}.")
+        elif action == "remove":
+            ok = db.remove_user(target_id, cfg.owner_id)
+            sessions.pop(target_id, None)
+            await message.reply_text(
+                f"Removed user {target_id}." if ok else "Could not remove user.")
+        elif action == "promote":
+            db.set_user(target_id, role="admin", status="approved")
+            await message.reply_text(
+                f"Promoted {target_id} to admin. They set a password with /admin.")
+        elif action == "demote":
+            db.set_user(target_id, role="user")
+            db.delete_sessions(target_id)
+            sessions.pop(target_id, None)
+            await message.reply_text(f"Demoted {target_id} to normal user.")
+    elif action == "changepassword":
+        states[user.id] = {"flow": "change_old"}
+        await message.reply_text("Send your OLD admin password.")
+    elif action == "mfa":
+        secret = generate_totp_secret()
+        states[user.id] = {"flow": "mfa_setup", "secret": secret}
+        await message.reply_text(
+            "Add this secret to Google/Microsoft Authenticator, then send "
+            f"the current 6-digit code to confirm:\n\nSecret: {secret}\n"
+            f"URI: {totp_uri(secret, str(user.id))}\n\n"
+            "Codes change every 30 seconds. Keep the secret private.")
+    else:
+        await message.reply_text(dashboard_text())
+
+
+@app.on_callback_query(filters.regex(r"^(approve|ban):(\d+)$"))
+async def cb_approve_ban(_, query) -> None:
+    if not admin_logged_in(query.from_user.id) \
+            and query.from_user.id != cfg.owner_id:
+        await query.answer("Admin login required: /admin", show_alert=True)
+        return
+    action, target = query.data.split(":")
+    target_id = int(target)
+    if target_id == cfg.owner_id:
+        await query.answer("Owner is protected.", show_alert=True)
+        return
+    db.upsert_user(target_id, None)
+    db.set_user(target_id, status="approved" if action == "approve" else "banned")
+    await query.answer(f"{action} done for {target_id}")
+
+
+# ---------- sensitive text flows + plain links ----------
+@app.on_message(filters.text & ~filters.command(
+    ["start", "help", "id", "download", "list", "search", "export",
+     "status", "admin"]))
+async def text_handler(_, message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    text = (message.text or "").strip()
+    state = states.get(user.id)
+
+    if state:
+        flow = state["flow"]
+        row = db.get_user(user.id)
+        await delete_quietly(message)  # passwords/codes/tokens
+
+        if flow == "setup_password":
+            if len(text) < 8:
+                await app.send_message(message.chat.id,
+                                       "Password too short. Min 8 characters. Try /admin again.")
+                states.pop(user.id, None)
+                return
+            db.set_user(user.id, password_hash=hash_password(text),
+                        failed_logins=0, locked_until=0)
+            states.pop(user.id, None)
+            start_session(user.id)
+            await app.send_message(message.chat.id,
+                                   "Admin password set. Logged in.\n\n" + dashboard_text())
+            return
+
+        if flow == "login_password":
+            if row and row["locked_until"] and row["locked_until"] > time.time():
+                states[user.id] = {"flow": "master_token"}
+                await app.send_message(
+                    message.chat.id,
+                    "Too many wrong passwords. Account locked. "
+                    "Owner can send the master admin token to recover access.")
+                return
+            if row and verify_password(text, row["password_hash"]):
+                db.set_user(user.id, failed_logins=0, locked_until=0)
+                if row["totp_secret"]:
+                    states[user.id] = {"flow": "login_totp"}
+                    await app.send_message(
+                        message.chat.id,
+                        "Password correct. Send the 6-digit authenticator code.")
+                else:
+                    states.pop(user.id, None)
+                    start_session(user.id)
+                    await app.send_message(message.chat.id,
+                                           "Admin logged in.\n\n" + dashboard_text())
+            else:
+                failed = (row["failed_logins"] or 0) + 1 if row else 1
+                locked = int(time.time()) + 900 if failed >= 5 else 0
+                if row:
+                    db.set_user(user.id, failed_logins=failed, locked_until=locked)
+                states[user.id] = {"flow": "master_token"}
+                await app.send_message(
+                    message.chat.id,
+                    "Password mismatch. If you are the main owner, send the "
+                    "master admin token to recover access. Normal admins: "
+                    "ask the owner to reset you. Send /admin to try password again "
+                    "after lock time.")
+            return
+
+        if flow == "master_token":
+            states.pop(user.id, None)
+            if user.id == cfg.owner_id and verify_master_token(
+                    text, cfg.master_token_hash):
+                db.set_user(user.id, failed_logins=0, locked_until=0)
+                start_session(user.id)
+                await app.send_message(
+                    message.chat.id,
+                    "Master token accepted. Owner access granted. "
+                    "Change your admin password now with /admin changepassword.\n\n"
+                    + dashboard_text())
+            else:
+                await app.send_message(message.chat.id,
+                                       "Master token rejected. Access denied.")
+            return
+
+        if flow == "login_totp":
+            states.pop(user.id, None)
+            if row and verify_totp(row["totp_secret"], text):
+                start_session(user.id)
+                await app.send_message(message.chat.id,
+                                       "MFA verified. Admin logged in.\n\n"
+                                       + dashboard_text())
+            else:
+                await app.send_message(message.chat.id,
+                                       "Wrong authenticator code. Send /admin to retry.")
+            return
+
+        if flow == "mfa_setup":
+            secret = state.get("secret", "")
+            states.pop(user.id, None)
+            if verify_totp(secret, text):
+                db.set_user(user.id, totp_secret=secret)
+                await app.send_message(
+                    message.chat.id,
+                    "MFA enabled. Future admin logins need password + "
+                    "6-digit code (changes every 30 seconds).")
+            else:
+                await app.send_message(message.chat.id,
+                                       "Code did not match. MFA not enabled. Try /admin mfa again.")
+            return
+
+        if flow == "change_old":
+            if row and verify_password(text, row["password_hash"]):
+                states[user.id] = {"flow": "change_new"}
+                await app.send_message(message.chat.id,
+                                       "Old password correct. Send NEW password (min 8).")
+            else:
+                states.pop(user.id, None)
+                await app.send_message(message.chat.id,
+                                       "Old password mismatch. Password not changed.")
+            return
+
+        if flow == "change_new":
+            states.pop(user.id, None)
+            if len(text) < 8:
+                await app.send_message(message.chat.id,
+                                       "New password too short. Not changed.")
+                return
+            db.set_user(user.id, password_hash=hash_password(text))
+            await app.send_message(message.chat.id, "Admin password changed.")
+            return
+
+    if text.startswith(("http://", "https://")):
+        await enqueue(text.split()[0], message)
+
+
+async def main() -> None:
+    worker = asyncio.create_task(queue_worker())
+    await app.start()
+    me = await app.get_me()
+    log.info("Bot started as @%s, storage chat %s", me.username, cfg.storage_chat_id)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        worker.cancel()
+        await app.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

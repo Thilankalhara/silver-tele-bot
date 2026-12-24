@@ -1,0 +1,10 @@
+services:
+  download-manager:
+    build: .
+    container_name: telegram-download-manager
+    restart: unless-stopped
+    env_file: .env
+    mem_limit: 1024m
+    volumes:
+      - ./data:/app/data
+      - ./work:/app/work
