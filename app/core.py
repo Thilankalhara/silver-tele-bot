@@ -550,16 +550,32 @@ async def process_local_file(src: Path, source_url: str, cfg: Config, db: Databa
                     if item is None:
                         return
                     idx, part_path, part_name = item
+                    part_size_bytes = part_path.stat().st_size
                     caption = (f"#{file_id} {src.name}\n"
-                               f"Part {idx}/{total_parts} | {human_size(part_path.stat().st_size)}")
-                    result = await uploader.upload_part(part_path, caption)
+                               f"Part {idx}/{total_parts} | {human_size(part_size_bytes)}")
+
+                    async def part_progress(current: int, total: int,
+                                            _idx: int = idx,
+                                            _name: str = part_name,
+                                            _psize: int = part_size_bytes) -> None:
+                        denom = total or _psize
+                        bar = progress_bar(current, denom)
+                        sz = f"{human_size(current)} / {human_size(denom)}"
+                        await progress(
+                            f"Uploading part {_idx}/{total_parts}: {_name}\n"
+                            f"{bar}\n{sz}")
+
+                    await part_progress(0, part_size_bytes)
+                    try:
+                        result = await uploader.upload_part(
+                            part_path, caption, on_progress=part_progress)
+                    except TypeError:
+                        result = await uploader.upload_part(part_path, caption)
                     db.mark_part_uploaded(file_id, idx, result["file_id"],
                                           result["message_id"], result["chat_id"])
                     part_path.unlink(missing_ok=True)  # auto-release this part
                     async with lock:
                         uploaded += 1
-                        await progress(f"Uploaded part {uploaded}/{total_parts} "
-                                       f"to Telegram, local part released.")
                         bar = progress_bar(uploaded, total_parts)
                         await progress(f"Uploading {src.name}\n{bar}\nPart {uploaded}/{total_parts} uploaded, local part released.")
                 finally:

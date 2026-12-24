@@ -59,10 +59,16 @@ class TelegramUploader:
         self.client = client
         self.chat_id = chat_id
 
-    async def upload_part(self, path: Path, caption: str) -> dict:
+    async def upload_part(self, path: Path, caption: str,
+                          on_progress=None) -> dict:
+        async def _tg_progress(current: int, total: int) -> None:
+            if on_progress is not None:
+                await on_progress(current, total)
+
         msg = await self.client.send_document(
             self.chat_id, document=str(path), caption=caption,
-            force_document=True)
+            force_document=True,
+            progress=_tg_progress if on_progress is not None else None)
         return {"file_id": msg.document.file_id, "message_id": msg.id,
                 "chat_id": self.chat_id}
 
