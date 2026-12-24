@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    aria2 clamav clamav-freshclam \
+    aria2 clamav clamav-freshclam gcc libc6-dev \
     && freshclam || true \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
