@@ -1,0 +1,41 @@
+services:
+  - type: worker
+    name: silver-tele-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    disk:
+      name: bot-data
+      mountPath: /data
+      sizeGB: 50
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: SESSION_STRING
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: STORAGE_CHAT_ID
+        sync: false
+      - key: MASTER_TOKEN_HASH
+        sync: false
+      - key: ADMIN_SESSION_HOURS
+        value: "12"
+      - key: VIRUS_SCAN
+        value: "1"
+      - key: PART_MIB
+        value: "1900"
+      - key: UPLOAD_WORKERS
+        value: "2"
+      - key: ARIA2_CONNECTIONS
+        value: "16"
+      - key: MIN_FREE_GB
+        value: "5"
+      - key: WORK_DIR
+        value: /data/work
+      - key: DB_PATH
+        value: /data/data/index.db

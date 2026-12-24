@@ -18,10 +18,11 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Optional, Protocol
+from typing import Any, Awaitable, Callable, Optional, Protocol
 from urllib.parse import unquote, urlparse
 
 CHUNK = 8 * 1024 * 1024
+DatabaseRow = sqlite3.Row | dict[str, Any]
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
@@ -45,6 +46,7 @@ class Config:
     storage_chat_id: int = 0
     work_dir: Path = Path("work")
     db_path: Path = Path("data/index.db")
+    database_url: str = ""
     part_mib: int = 1900  # 3900 for Telegram Premium userbot
     upload_workers: int = 2  # 2-4 is the sweet spot on 2GB RAM
     aria2_connections: int = 16
@@ -66,6 +68,7 @@ class Config:
             storage_chat_id=int(os.getenv("STORAGE_CHAT_ID", "0")),
             work_dir=Path(os.getenv("WORK_DIR", "work")),
             db_path=Path(os.getenv("DB_PATH", "data/index.db")),
+            database_url=os.getenv("DATABASE_URL", "").strip(),
             part_mib=int(os.getenv("PART_MIB", "1900")),
             upload_workers=max(1, min(4, int(os.getenv("UPLOAD_WORKERS", "2")))),
             aria2_connections=max(1, min(32, int(os.getenv("ARIA2_CONNECTIONS", "16")))),
@@ -126,186 +129,238 @@ def sha256_file(path: Path) -> str:
 
 
 class Database:
-    def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(
-            """
+    def __init__(self, path: Path, database_url: str = ""):
+        self.is_postgres = bool(database_url.strip())
+        if self.is_postgres:
+            database_url = database_url.strip()
+            if database_url.startswith("postgres://"):
+                database_url = "postgresql://" + database_url[len("postgres://"):]
+            if not database_url.startswith("postgresql://"):
+                raise ValueError("DATABASE_URL must use the postgres:// or postgresql:// scheme.")
+            try:
+                import psycopg
+                from psycopg.rows import dict_row
+            except ImportError as exc:
+                raise RuntimeError("PostgreSQL support requires psycopg; install the project requirements.") from exc
+            self.conn = psycopg.connect(database_url, row_factory=dict_row)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(path, check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+
+        id_type = "BIGSERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        integer_type = "BIGINT" if self.is_postgres else "INTEGER"
+        schema = f"""
             CREATE TABLE IF NOT EXISTS files (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_type},
                 name TEXT NOT NULL,
                 source_url TEXT,
-                size INTEGER DEFAULT 0,
+                size {integer_type} DEFAULT 0,
                 sha256 TEXT,
                 status TEXT DEFAULT 'queued',
                 error TEXT,
-                created_at INTEGER,
-                completed_at INTEGER
+                created_at {integer_type},
+                completed_at {integer_type}
             );
             CREATE TABLE IF NOT EXISTS parts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_id INTEGER NOT NULL REFERENCES files(id),
+                id {id_type},
+                file_id {integer_type} NOT NULL REFERENCES files(id),
                 idx INTEGER NOT NULL,
                 name TEXT NOT NULL,
-                size INTEGER NOT NULL,
+                size {integer_type} NOT NULL,
                 sha256 TEXT NOT NULL,
                 tg_file_id TEXT,
-                tg_message_id INTEGER,
-                tg_chat_id INTEGER,
+                tg_message_id {integer_type},
+                tg_chat_id {integer_type},
                 status TEXT DEFAULT 'pending',
                 UNIQUE(file_id, idx)
             );
             CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
             CREATE INDEX IF NOT EXISTS idx_files_url ON files(source_url);
             CREATE TABLE IF NOT EXISTS users (
-                telegram_id INTEGER PRIMARY KEY,
+                telegram_id {integer_type} PRIMARY KEY,
                 username TEXT,
                 role TEXT DEFAULT 'user',      -- owner | admin | user
                 status TEXT DEFAULT 'pending', -- pending | approved | banned
                 password_hash TEXT,
                 totp_secret TEXT,
                 failed_logins INTEGER DEFAULT 0,
-                locked_until INTEGER DEFAULT 0,
-                created_at INTEGER
+                locked_until {integer_type} DEFAULT 0,
+                created_at {integer_type}
             );
             CREATE TABLE IF NOT EXISTS admin_sessions (
                 token_hash TEXT PRIMARY KEY,
-                telegram_id INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
+                telegram_id {integer_type} NOT NULL,
+                expires_at {integer_type} NOT NULL
             );
             """
-        )
+        if self.is_postgres:
+            for statement in schema.split(";"):
+                if statement.strip():
+                    self.conn.execute(statement)
+        else:
+            self.conn.executescript(schema)
         self.conn.commit()
 
+    def _execute(self, query: str, params: tuple = ()):
+        if self.is_postgres:
+            query = query.replace("?", "%s")
+        return self.conn.execute(query, params)
+
     def create_file(self, name: str, source_url: str) -> int:
-        cur = self.conn.execute(
-            "INSERT INTO files(name, source_url, status, created_at) VALUES(?,?,?,?)",
-            (name, source_url, "downloading", int(time.time())),
-        )
+        values = (name, source_url, "downloading", int(time.time()))
+        if self.is_postgres:
+            cur = self._execute(
+                "INSERT INTO files(name, source_url, status, created_at) VALUES(?,?,?,?) RETURNING id",
+                values,
+            )
+            file_id = cur.fetchone()["id"]
+        else:
+            cur = self._execute(
+                "INSERT INTO files(name, source_url, status, created_at) VALUES(?,?,?,?)",
+                values,
+            )
+            file_id = cur.lastrowid
         self.conn.commit()
-        return int(cur.lastrowid)
+        return int(file_id)
 
     def update_file(self, file_id: int, **fields) -> None:
         if not fields:
             return
         cols = ", ".join(f"{k}=?" for k in fields)
-        self.conn.execute(f"UPDATE files SET {cols} WHERE id=?",
-                          (*fields.values(), file_id))
+        self._execute(f"UPDATE files SET {cols} WHERE id=?",
+                      (*fields.values(), file_id))
         self.conn.commit()
 
     def add_part(self, file_id: int, idx: int, name: str, size: int, sha: str) -> None:
-        self.conn.execute(
-            "INSERT OR REPLACE INTO parts(file_id, idx, name, size, sha256, status)"
-            " VALUES(?,?,?,?,?,'pending')",
-            (file_id, idx, name, size, sha),
-        )
+        if self.is_postgres:
+            self._execute(
+                "INSERT INTO parts(file_id, idx, name, size, sha256, status)"
+                " VALUES(?,?,?,?,?,'pending')"
+                " ON CONFLICT(file_id, idx) DO UPDATE SET"
+                " name=EXCLUDED.name, size=EXCLUDED.size, sha256=EXCLUDED.sha256,"
+                " tg_file_id=NULL, tg_message_id=NULL, tg_chat_id=NULL, status='pending'",
+                (file_id, idx, name, size, sha),
+            )
+        else:
+            self._execute(
+                "INSERT OR REPLACE INTO parts(file_id, idx, name, size, sha256, status)"
+                " VALUES(?,?,?,?,?,'pending')",
+                (file_id, idx, name, size, sha),
+            )
         self.conn.commit()
 
     def mark_part_uploaded(self, file_id: int, idx: int, tg_file_id: str,
                            tg_message_id: int, tg_chat_id: int) -> None:
-        self.conn.execute(
+        self._execute(
             "UPDATE parts SET tg_file_id=?, tg_message_id=?, tg_chat_id=?,"
             " status='uploaded' WHERE file_id=? AND idx=?",
             (tg_file_id, tg_message_id, tg_chat_id, file_id, idx),
         )
         self.conn.commit()
 
-    def get_file(self, file_id: int) -> Optional[sqlite3.Row]:
-        return self.conn.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+    def get_file(self, file_id: int) -> Optional[DatabaseRow]:
+        return self._execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
 
-    def get_parts(self, file_id: int) -> list[sqlite3.Row]:
-        return self.conn.execute(
+    def get_parts(self, file_id: int) -> list[DatabaseRow]:
+        return self._execute(
             "SELECT * FROM parts WHERE file_id=? ORDER BY idx", (file_id,)).fetchall()
 
-    def list_files(self, limit: int = 20) -> list[sqlite3.Row]:
-        return self.conn.execute(
+    def list_files(self, limit: int = 20) -> list[DatabaseRow]:
+        return self._execute(
             "SELECT * FROM files WHERE status='completed' ORDER BY id DESC LIMIT ?",
             (limit,)).fetchall()
 
-    def search_files(self, query: str, limit: int = 20) -> list[sqlite3.Row]:
-        return self.conn.execute(
+    def search_files(self, query: str, limit: int = 20) -> list[DatabaseRow]:
+        return self._execute(
             "SELECT * FROM files WHERE status='completed' AND name LIKE ?"
             " ORDER BY id DESC LIMIT ?",
             (f"%{query}%", limit)).fetchall()
 
-    def find_by_url(self, url: str) -> Optional[sqlite3.Row]:
-        return self.conn.execute(
+    def find_by_url(self, url: str) -> Optional[DatabaseRow]:
+        return self._execute(
             "SELECT * FROM files WHERE source_url=? AND status='completed'"
             " ORDER BY id DESC LIMIT 1", (url,)).fetchone()
 
-    def find_by_hash(self, sha: str, exclude_id: int = -1) -> Optional[sqlite3.Row]:
-        return self.conn.execute(
+    def find_by_hash(self, sha: str, exclude_id: int = -1) -> Optional[DatabaseRow]:
+        return self._execute(
             "SELECT * FROM files WHERE sha256=? AND status='completed' AND id<>?"
             " ORDER BY id DESC LIMIT 1", (sha, exclude_id)).fetchone()
 
     def stats(self) -> dict:
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT COUNT(*) AS files, COALESCE(SUM(size),0) AS bytes"
             " FROM files WHERE status='completed'").fetchone()
-        parts = self.conn.execute(
+        parts = self._execute(
             "SELECT COUNT(*) AS c FROM parts WHERE status='uploaded'").fetchone()
         return {"files": row["files"], "bytes": row["bytes"], "parts": parts["c"]}
 
     # ----- users / admin -----
     def ensure_owner(self, owner_id: int) -> None:
-        self.conn.execute(
+        self._execute(
             "INSERT INTO users(telegram_id, role, status, created_at)"
             " VALUES(?, 'owner', 'approved', ?)"
             " ON CONFLICT(telegram_id) DO UPDATE SET role='owner', status='approved'",
             (owner_id, int(time.time())))
         self.conn.commit()
 
-    def upsert_user(self, telegram_id: int, username: str | None) -> sqlite3.Row:
-        self.conn.execute(
+    def upsert_user(self, telegram_id: int, username: str | None) -> DatabaseRow:
+        self._execute(
             "INSERT INTO users(telegram_id, username, created_at) VALUES(?,?,?)"
             " ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username",
             (telegram_id, username, int(time.time())))
         self.conn.commit()
         return self.get_user(telegram_id)
 
-    def get_user(self, telegram_id: int) -> Optional[sqlite3.Row]:
-        return self.conn.execute(
+    def get_user(self, telegram_id: int) -> Optional[DatabaseRow]:
+        return self._execute(
             "SELECT * FROM users WHERE telegram_id=?", (telegram_id,)).fetchone()
 
-    def list_users(self) -> list[sqlite3.Row]:
-        return self.conn.execute(
+    def list_users(self) -> list[DatabaseRow]:
+        return self._execute(
             "SELECT * FROM users ORDER BY role, telegram_id").fetchall()
 
     def set_user(self, telegram_id: int, **fields) -> None:
         cols = ", ".join(f"{k}=?" for k in fields)
-        self.conn.execute(f"UPDATE users SET {cols} WHERE telegram_id=?",
-                          (*fields.values(), telegram_id))
+        self._execute(f"UPDATE users SET {cols} WHERE telegram_id=?",
+                      (*fields.values(), telegram_id))
         self.conn.commit()
 
     def remove_user(self, telegram_id: int, owner_id: int) -> bool:
         if telegram_id == owner_id:
             return False  # owner can never be removed/banned
-        cur = self.conn.execute(
+        cur = self._execute(
             "DELETE FROM users WHERE telegram_id=? AND role<>'owner'",
             (telegram_id,))
-        self.conn.execute("DELETE FROM admin_sessions WHERE telegram_id=?",
-                          (telegram_id,))
+        self._execute("DELETE FROM admin_sessions WHERE telegram_id=?",
+                      (telegram_id,))
         self.conn.commit()
         return cur.rowcount > 0
 
     def create_session(self, token_hash: str, telegram_id: int,
                        expires_at: int) -> None:
-        self.conn.execute(
-            "INSERT OR REPLACE INTO admin_sessions(token_hash, telegram_id,"
-            " expires_at) VALUES(?,?,?)", (token_hash, telegram_id, expires_at))
+        if self.is_postgres:
+            self._execute(
+                "INSERT INTO admin_sessions(token_hash, telegram_id, expires_at)"
+                " VALUES(?,?,?) ON CONFLICT(token_hash) DO UPDATE SET"
+                " telegram_id=EXCLUDED.telegram_id, expires_at=EXCLUDED.expires_at",
+                (token_hash, telegram_id, expires_at))
+        else:
+            self._execute(
+                "INSERT OR REPLACE INTO admin_sessions(token_hash, telegram_id,"
+                " expires_at) VALUES(?,?,?)", (token_hash, telegram_id, expires_at))
         self.conn.commit()
 
     def session_user(self, token_hash: str) -> Optional[int]:
-        row = self.conn.execute(
+        row = self._execute(
             "SELECT telegram_id FROM admin_sessions"
             " WHERE token_hash=? AND expires_at>?", (token_hash, int(time.time()))
         ).fetchone()
         return int(row["telegram_id"]) if row else None
 
     def delete_sessions(self, telegram_id: int) -> None:
-        self.conn.execute("DELETE FROM admin_sessions WHERE telegram_id=?",
-                          (telegram_id,))
+        self._execute("DELETE FROM admin_sessions WHERE telegram_id=?",
+                      (telegram_id,))
         self.conn.commit()
 
     def manifest(self, file_id: int) -> dict:

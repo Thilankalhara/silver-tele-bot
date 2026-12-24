@@ -110,6 +110,7 @@ python app/bot.py
 | `MIN_FREE_GB` | No | `5` | Free-space reserve required in addition to the reported download size |
 | `WORK_DIR` | No | `work` | Temporary download and job directory |
 | `DB_PATH` | No | `data/index.db` | SQLite catalog path |
+| `DATABASE_URL` | No | — | PostgreSQL connection URL; when set, PostgreSQL replaces SQLite |
 | `VIRUS_SCAN` | No | `1` | Set to `0`, `false`, or `no` to disable scanning (not recommended) |
 | `MASTER_TOKEN_HASH` | No | — | SHA-256 hash used for owner admin recovery; keep the token itself offline |
 | `ADMIN_SESSION_HOURS` | No | `12` | Admin login session lifetime |
@@ -155,9 +156,23 @@ The joiner checks part sizes and SHA-256 hashes, then verifies the rebuilt file 
 
 ## Deployment notes
 
-For a persistent 24/7 service, a VPS with Docker and persistent disk is the recommended deployment target for this project's current storage model. The [`deploy/deploy_colab.ipynb`](deploy/deploy_colab.ipynb) notebook deploys this public repository over SSH to a VPS you control. Run its first code cell to display the guided form grouped into Telegram and VPS/SSH settings, then follow the numbered setup cells. The **Publish / Deploy** button activates after validation and only connects to the VPS when clicked. Do not use **Run all**. The VPS must already have Git, Docker Engine, and the Docker Compose plugin installed, and the SSH user must be allowed to run Docker. The notebook verifies a host-key fingerprint before sending SSH credentials, checks remote command exit codes, and sends `.env` directly to the VPS with owner-only permissions. You will need VPS SSH credentials and a host fingerprint in addition to your Telegram credentials.
+For a persistent 24/7 service, use a VPS or a cloud provider with persistent storage. The `deploy/` folder now contains a focused Colab notebook for each provider:
 
-The notebook supports VPS deployment over SSH only; it does not deploy to Heroku, Railway, Azure, or Render. Heroku's ephemeral filesystem is not suitable for this app's local SQLite catalog and job files without additional persistent storage and application changes. Do not rely on an untested one-click deployment path. Google Colab is temporary and is not suitable for always-on operation.
+- [VPS / SSH](deploy/deploy_vps_colab.ipynb)
+- [Railway](deploy/deploy_railway_colab.ipynb)
+- [Render](deploy/deploy_render_colab.ipynb)
+- [Heroku](deploy/deploy_heroku_colab.ipynb)
+
+The original [combined provider notebook](deploy/deploy_colab.ipynb) is still available. Provider setup requirements:
+
+- **VPS:** deploys over SSH after verifying the server host-key fingerprint. The VPS must already have Git, Docker Engine, Docker Compose, and enough persistent disk space. The notebook sends `.env` directly to the VPS with owner-only permissions.
+- **Railway:** deploys to an existing Railway service. Before publishing, create and attach a persistent volume mounted at `/data`, and prepare a project token plus the project, environment, and service IDs.
+- **Render:** creates a background worker from this repository and provisions a persistent disk mounted at `/data`. Render persistent disks require a paid service plan; check the current price and size the disk for the largest download, temporary parts, and safety reserve.
+- **Heroku:** verifies the account email against the API key and can create a personal or Team app in the selected `eu`/`us` region using the `container` stack. App name and Team are optional; leave the app name blank for a random name. App creation does not attach PostgreSQL or start paid dynos. Attach Heroku Postgres before deployment; scale one worker manually after deployment and review current pricing.
+
+Each provider notebook has separate titled sections for Telegram credentials, provider access, app/service setup, repository URL and branch, recovery-token generation, credential initialization, deployment, deployment logs, and logout/credential clearing. The Heroku notebook has a real account-verification step and a separate app-creation button; creating an app is an explicit action and does not provision paid add-ons or dynos. API hashes, bot tokens, SSH passwords, and provider API keys are entered in masked password widgets; ordinary `#@param` values become part of the notebook cell source. Do not save or share a filled notebook. Run the sections in order, initialize the credentials, then click **Deploy**. Initialization is local and does not contact Telegram or a provider; do not use **Run all**. Google Colab is not the always-on bot host.
+
+Heroku uses PostgreSQL for the persistent catalog, part metadata, user approvals, and admin state whenever `DATABASE_URL` is set. Its dyno filesystem remains ephemeral: temporary downloads and Pyrogram session files can disappear on restart, and an in-progress job may be interrupted. Completed file parts are stored in the Telegram channel, not on the dyno. Heroku does not migrate an existing SQLite database; a new Heroku database starts with an empty catalog and users must request access again. Review Heroku Postgres and worker pricing before provisioning/scaling resources.
 
 [`deploy/deploy_any_bot_colab.ipynb`](deploy/deploy_any_bot_colab.ipynb) is a separate generic notebook for other projects.
 

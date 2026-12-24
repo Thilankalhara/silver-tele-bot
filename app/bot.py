@@ -37,7 +37,7 @@ log = logging.getLogger("download-manager")
 cfg = Config.from_env()
 cfg.work_dir.mkdir(parents=True, exist_ok=True)
 Path("data").mkdir(exist_ok=True)
-db = Database(cfg.db_path)
+db = Database(cfg.db_path, cfg.database_url)
 db.ensure_owner(cfg.owner_id)
 
 app = Client(
