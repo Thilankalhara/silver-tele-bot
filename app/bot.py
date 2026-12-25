@@ -6,13 +6,13 @@ split into parts (part001, part002, ...) -> parallel upload to
 Telegram storage -> auto-release server storage. Export resends
 parts + manifest + joiner; exe/zip/video/anything is rebuilt exact.
 
-Admin: /admin login (password + optional TOTP MFA), master-token
-recovery for the owner, dashboard with resources, user access
-approve/ban/remove (owner can never be banned/removed).
+Admin: password + optional TOTP MFA for admins; configured owner ID has
+passwordless access. Dashboard shows resources and user access controls.
 """
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import re
@@ -35,7 +35,8 @@ from auth import (generate_totp_secret, hash_password, hash_token, totp_uri,
 from core import (Config, Database, download_url, human_size,
                   available_video_heights, download_video_url,
                   inspect_video_url, process_local_file, VideoInspectionError,
-                  validate_url, video_format_selector)
+                  safe_video_error_message, validate_url,
+                  video_format_selector)
 from job_queue import DownloadJob, remove_queued_jobs
 
 logging.basicConfig(level=logging.INFO,
@@ -122,6 +123,8 @@ def is_admin_user(user_id: int) -> bool:
 
 
 def admin_logged_in(user_id: int) -> bool:
+    if user_id == cfg.owner_id:
+        return is_admin_user(user_id)
     token = sessions.get(user_id)
     return bool(token and db.session_user(hash_token(token)) == user_id
                 and is_admin_user(user_id))
@@ -323,7 +326,7 @@ async def enqueue(url: str, message: Message) -> None:
     try:
         info = await inspect_video_url(url)
     except VideoInspectionError as exc:
-        detail = re.sub(r"https?://\S+", "[source URL]", str(exc))[:500]
+        detail = safe_video_error_message(str(exc))
         await status.edit_text(
             f"Could not inspect this video link: {detail}", parse_mode=None)
         return
@@ -583,45 +586,102 @@ def dashboard_text(user_id: int) -> str:
     usage = shutil.disk_usage(cfg.work_dir)
     s = db.stats()
     users = db.list_users()
+    owner = user_id == cfg.owner_id
     lines = [
-        "Admin Dashboard",
-        f"Files in Telegram storage: {s['files']} ({s['parts']} parts, "
-        f"{human_size(s['bytes'])})",
-        f"Users: {len(users)} | Approved: "
+        "<b>🛠 ADMIN CONTROL CENTER</b>",
+        "<i>Bot overview and user access</i>",
+        "",
+        "<b>📊 SYSTEM</b>",
+        f"📦 <b>Stored files:</b> {s['files']} "
+        f"({s['parts']} parts · {human_size(s['bytes'])})",
+        f"👥 <b>Users:</b> {len(users)} · Approved: "
         f"{sum(1 for u in users if u['status'] == 'approved')} | "
-        f"Pending: {sum(1 for u in users if u['status'] == 'pending')} | "
+        f"Pending: {sum(1 for u in users if u['status'] == 'pending')} · "
         f"Banned: {sum(1 for u in users if u['status'] == 'banned')}",
-        f"Queue: {job_queue.qsize()} | Current job: "
-        f"{'running' if current_task else 'idle'}",
-        f"Disk free: {human_size(usage.free)} / {human_size(usage.total)}",
+        f"⚙️ <b>Queue:</b> {job_queue.qsize()} · "
+        f"Active job: {'running' if current_task else 'idle'}",
+        f"💽 <b>Disk free:</b> {human_size(usage.free)} / "
+        f"{human_size(usage.total)}",
     ]
     try:
         import psutil
         vm = psutil.virtual_memory()
-        lines.append(f"CPU: {psutil.cpu_percent(interval=0.5):.0f}% | "
-                     f"RAM: {human_size(vm.used)} / {human_size(vm.total)} "
-                     f"({vm.percent:.0f}%)")
+        lines.append(
+            f"🖥 <b>CPU:</b> {psutil.cpu_percent(interval=0.5):.0f}% · "
+            f"<b>RAM:</b> {human_size(vm.used)} / {human_size(vm.total)} "
+            f"({vm.percent:.0f}%)")
         net = psutil.net_io_counters()
-        lines.append(f"Network total: down {human_size(net.bytes_recv)}, "
-                     f"up {human_size(net.bytes_sent)}")
+        lines.append(
+            f"🌐 <b>Network:</b> ↓ {human_size(net.bytes_recv)} · "
+            f"↑ {human_size(net.bytes_sent)}")
     except Exception:
-        lines.append("CPU/RAM: install psutil for resource stats")
-    commands = [
-        "/stop all - cancel the active job and all queued jobs\n"
-        "/admin users - list users\n"
-        "/admin approve <id|@username> | /admin ban <id|@username>\n"
-        "/admin unban <id|@username> | /admin remove <id|@username>"
-    ]
-    if user_id == cfg.owner_id:
-        commands.append(
-            "/admin promote <id|@username> | /admin demote <id|@username>\n"
-            "Only the owner can promote, demote, or remove admins.")
-    commands.extend([
-        "/admin changepassword - change your admin password\n"
-        "/admin mfa - set up authenticator app (30s code)\n"
-        "/admin logout"
+        lines.append("🖥 <i>Install psutil for CPU/RAM statistics.</i>")
+    lines.extend([
+        "",
+        "<b>👤 USER ACCESS</b>",
+        "<code>/admin users</code> — show saved users",
+        "<code>/admin approve @alice123</code> — approve a request",
+        "<code>/admin ban 123456789</code> — block a user",
+        "<code>/admin unban @alice123</code> — restore access",
+        "<code>/admin remove @alice123</code> — delete the user; they must "
+        "request approval again",
+        "",
+        "<b>💡 Target tips</b>",
+        "Use a numeric Telegram ID or a unique @username already known to "
+        "the bot.",
+        "<code>/admin remove 123456789</code>",
     ])
-    lines.append("\nCommands:\n" + "\n".join(commands))
+    if owner:
+        lines.extend([
+            "",
+            "<b>👑 OWNER ONLY</b>",
+            "<code>/admin promote @alice123</code> — make a user an admin",
+            "<code>/admin demote @alice123</code> — return an admin to user",
+            "Only the owner can promote, demote, or remove admin accounts.",
+            "<i>Owner access uses your configured Telegram account without a "
+            "password. Protect that account.</i>",
+        ])
+    else:
+        lines.extend([
+            "",
+            "<b>🔐 ADMIN SECURITY</b>",
+            "<code>/admin changepassword</code> · "
+            "<code>/admin mfa</code> · <code>/admin logout</code>",
+        ])
+    lines.extend([
+        "",
+        "<b>🧰 BOT</b>",
+        "<code>/stop all</code> — stop active and queued jobs",
+    ])
+    return "\n".join(lines)
+
+
+def admin_dashboard_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    buttons = [[
+        InlineKeyboardButton("👥 Users", callback_data="adminpanel:users"),
+        InlineKeyboardButton("🔄 Refresh", callback_data="adminpanel:dashboard"),
+    ]]
+    if user_id != cfg.owner_id:
+        buttons.append([InlineKeyboardButton(
+            "🔒 Log out", callback_data="adminpanel:logout")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def admin_users_text() -> str:
+    users = db.list_users()
+    lines = ["<b>👥 BOT USERS</b>"]
+    for user_row in users[:25]:
+        username = ("@" + html.escape(user_row["username"])
+                    if user_row["username"] else "no username")
+        lines.append(
+            f"<code>{user_row['telegram_id']}</code> {username} · "
+            f"{html.escape(user_row['role'])}/{html.escape(user_row['status'])}")
+    if len(users) > 25:
+        lines.append(f"<i>Showing 25 of {len(users)} users.</i>")
+    if not users:
+        lines.append("No users yet.")
+    lines.append("\nUse <code>/admin remove @username</code> or "
+                 "<code>/admin remove 123456789</code> to remove a user.")
     return "\n".join(lines)
 
 
@@ -635,7 +695,15 @@ async def cmd_admin(_, message: Message) -> None:
     args = message.text.split()[1:]
     action = args[0].lower() if args else ""
 
+    if user.id == cfg.owner_id:
+        states.pop(user.id, None)
+
     if action == "logout":
+        if user.id == cfg.owner_id:
+            await message.reply_text(
+                "Owner access is passwordless and tied to your configured "
+                "Telegram account. Secure that account.")
+            return
         sessions.pop(user.id, None)
         db.delete_sessions(user.id)
         states.pop(user.id, None)
@@ -657,13 +725,13 @@ async def cmd_admin(_, message: Message) -> None:
 
     # Logged-in admin actions
     if action in ("", "dashboard"):
-        await message.reply_text(dashboard_text(user.id))
+        await message.reply_text(
+            dashboard_text(user.id),
+            reply_markup=admin_dashboard_keyboard(user.id))
     elif action == "users":
-        lines = []
-        for u in db.list_users():
-            lines.append(f"{u['telegram_id']} @{u['username'] or '-'} "
-                         f"[{u['role']}/{u['status']}]")
-        await message.reply_text("\n".join(lines) or "No users.")
+        await message.reply_text(
+            admin_users_text(),
+            reply_markup=admin_dashboard_keyboard(user.id))
     elif action in ("approve", "ban", "unban", "remove", "promote", "demote"):
         if len(args) != 2:
             await message.reply_text(
@@ -720,9 +788,19 @@ async def cmd_admin(_, message: Message) -> None:
             sessions.pop(target_id, None)
             await message.reply_text(f"Demoted {target_id} to normal user.")
     elif action == "changepassword":
+        if user.id == cfg.owner_id:
+            await message.reply_text(
+                "The configured owner uses passwordless access through "
+                "their Telegram account.")
+            return
         states[user.id] = {"flow": "change_old"}
         await message.reply_text("Send your OLD admin password.")
     elif action == "mfa":
+        if user.id == cfg.owner_id:
+            await message.reply_text(
+                "The configured owner uses passwordless access through "
+                "their Telegram account.")
+            return
         secret = generate_totp_secret()
         states[user.id] = {"flow": "mfa_setup", "secret": secret}
         await message.reply_text(
@@ -731,7 +809,47 @@ async def cmd_admin(_, message: Message) -> None:
             f"URI: {totp_uri(secret, str(user.id))}\n\n"
             "Codes change every 30 seconds. Keep the secret private.")
     else:
-        await message.reply_text(dashboard_text(user.id))
+        await message.reply_text(
+            dashboard_text(user.id),
+            reply_markup=admin_dashboard_keyboard(user.id))
+
+
+@app.on_callback_query(filters.regex(
+        r"^adminpanel:(dashboard|users|logout)$"))
+async def cb_admin_panel(_, query) -> None:
+    user = query.from_user
+    if not admin_logged_in(user.id):
+        await query.answer("Admin login required: /admin", show_alert=True)
+        return
+    if not query.message:
+        await query.answer("Admin panel message is unavailable.",
+                           show_alert=True)
+        return
+    action = query.data.split(":", 1)[1]
+    if action == "logout":
+        if user.id == cfg.owner_id:
+            await query.answer("Owner access is tied to your Telegram account.",
+                               show_alert=True)
+            return
+        sessions.pop(user.id, None)
+        db.delete_sessions(user.id)
+        states.pop(user.id, None)
+        await query.message.edit_text(
+            "Logged out. Use /admin to sign in.", reply_markup=None)
+        await query.answer("Logged out.")
+    elif action == "users":
+        await query.message.edit_text(
+            admin_users_text(),
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "⬅️ Dashboard", callback_data="adminpanel:dashboard")
+            ]]))
+        await query.answer()
+    else:
+        await query.message.edit_text(
+            dashboard_text(user.id),
+            reply_markup=admin_dashboard_keyboard(user.id))
+        await query.answer()
 
 
 @app.on_callback_query(filters.regex(r"^(approve|ban):(\d+)$"))
@@ -778,7 +896,8 @@ async def text_handler(_, message: Message) -> None:
             start_session(user.id)
             await app.send_message(message.chat.id,
                                    "Admin password set. Logged in.\n\n"
-                                   + dashboard_text(user.id))
+                                   + dashboard_text(user.id),
+                                   reply_markup=admin_dashboard_keyboard(user.id))
             return
 
         if flow == "login_password":
@@ -801,7 +920,9 @@ async def text_handler(_, message: Message) -> None:
                     start_session(user.id)
                     await app.send_message(message.chat.id,
                                            "Admin logged in.\n\n"
-                                           + dashboard_text(user.id))
+                                           + dashboard_text(user.id),
+                                           reply_markup=admin_dashboard_keyboard(
+                                               user.id))
             else:
                 failed = (row["failed_logins"] or 0) + 1 if row else 1
                 locked = int(time.time()) + 900 if failed >= 5 else 0
@@ -826,7 +947,8 @@ async def text_handler(_, message: Message) -> None:
                     message.chat.id,
                     "Master token accepted. Owner access granted. "
                     "Change your admin password now with /admin changepassword.\n\n"
-                    + dashboard_text(user.id))
+                    + dashboard_text(user.id),
+                    reply_markup=admin_dashboard_keyboard(user.id))
             else:
                 await app.send_message(message.chat.id,
                                        "Master token rejected. Access denied.")
@@ -838,7 +960,9 @@ async def text_handler(_, message: Message) -> None:
                 start_session(user.id)
                 await app.send_message(message.chat.id,
                                        "MFA verified. Admin logged in.\n\n"
-                                       + dashboard_text(user.id))
+                                       + dashboard_text(user.id),
+                                       reply_markup=admin_dashboard_keyboard(
+                                           user.id))
             else:
                 await app.send_message(message.chat.id,
                                        "Wrong authenticator code. Send /admin to retry.")

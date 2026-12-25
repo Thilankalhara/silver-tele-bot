@@ -7,7 +7,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "app"))
 
 from core import (Config, Database, process_local_file, progress_bar,
                  available_video_heights, infer_filename_extension,
-                 sanitize_filename, validate_url, video_format_selector)
+                 safe_video_error_message, sanitize_filename, validate_url,
+                 video_format_selector)
 
 
 class FakeUploader:
@@ -62,6 +63,14 @@ def test_available_video_qualities_and_format_selectors():
     assert video_format_selector(720) == (
         "bestvideo[height<=720]+bestaudio/best[height<=720]")
     assert video_format_selector() == "bestvideo+bestaudio/best"
+
+
+def test_video_cookie_errors_do_not_recommend_sharing_browser_cookies():
+    message = safe_video_error_message(
+        "Sign in to confirm you are not a bot. Use cookies-from-browser.")
+
+    assert "does not accept browser cookies" in message
+    assert "cookies-from-browser" not in message
 
 
 def test_pipeline_split_upload_auto_release(tmp_path):

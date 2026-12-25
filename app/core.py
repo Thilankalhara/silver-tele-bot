@@ -606,6 +606,17 @@ class VideoInspectionError(RuntimeError):
     pass
 
 
+def safe_video_error_message(error: str) -> str:
+    lowered = error.lower()
+    if "cookie" in lowered or "sign in to confirm" in lowered \
+            or "not a bot" in lowered:
+        return (
+            "This source requires sign-in or bot verification. The bot does "
+            "not accept browser cookies. Try a public video that works "
+            "without signing in, or use a direct media link.")
+    return re.sub(r"https?://\S+", "[source URL]", error)[:500]
+
+
 def _extract_video_info(url: str) -> dict | None:
     from yt_dlp import YoutubeDL  # type: ignore[reportMissingModuleSource]
     from yt_dlp.utils import (  # type: ignore[reportMissingModuleSource]
@@ -625,7 +636,7 @@ def _extract_video_info(url: str) -> dict | None:
     except UnsupportedError:
         return None
     except DownloadError as exc:
-        raise VideoInspectionError(str(exc)) from exc
+        raise VideoInspectionError(safe_video_error_message(str(exc))) from exc
     return info if isinstance(info, dict) and available_video_heights(info) else None
 
 
@@ -677,7 +688,7 @@ async def download_video_url(
 
     if return_code != 0:
         detail = "\n".join(output_tail)[-500:]
-        detail = re.sub(r"https?://\S+", "[source URL]", detail)
+        detail = safe_video_error_message(detail)
         raise RuntimeError(
             "Video download failed. Check that the source is public and "
             "supported, and that ffmpeg is installed.\n" + detail)

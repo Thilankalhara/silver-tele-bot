@@ -112,7 +112,7 @@ python app/bot.py
 | `DB_PATH` | No | `data/index.db` | SQLite catalog path |
 | `DATABASE_URL` | No | — | PostgreSQL connection URL; when set, PostgreSQL replaces SQLite |
 | `VIRUS_SCAN` | No | `1` | Set to `0`, `false`, or `no` to disable scanning (not recommended) |
-| `MASTER_TOKEN_HASH` | No | — | SHA-256 hash used for owner admin recovery; keep the token itself offline |
+| `MASTER_TOKEN_HASH` | No | — | Legacy owner recovery-token hash; passwordless owner access does not use it |
 | `ADMIN_SESSION_HOURS` | No | `12` | Admin login session lifetime |
 
 Review `.env.example` for the complete template. The Docker Compose configuration has a 1 GiB memory limit by default; adjust it to match your server and workload. More upload workers can increase network and disk usage.
@@ -133,9 +133,9 @@ Review `.env.example` for the complete template. The Docker Compose configuratio
 
 Bot-token sessions register this command list with Telegram at startup. User-session mode cannot configure the slash-command menu. Admins can use `/stop all` after logging in to cancel the active job and every queued job.
 
-New users must request access and be approved. Admin user-management commands accept a numeric Telegram user ID or a unique `@username` already known to the bot: `/admin approve <id|@username>`, `/admin ban <id|@username>`, `/admin unban <id|@username>`, `/admin remove <id|@username>`, `/admin promote <id|@username>`, and `/admin demote <id|@username>`. For example, `/admin remove @alice123` or `/admin ban 123456789`. Usernames are resolved from the bot's stored user list; use a numeric ID if the username is unknown or ambiguous. Only the owner can promote, demote, or remove admin accounts; the admin dashboard displays promote/demote commands only to the owner. Other admin commands include `/admin users`, `/admin changepassword`, `/admin mfa`, and `/admin logout`.
+New users must request access and be approved. The admin dashboard has **Users** and **Refresh** buttons and shows ready-to-copy examples. Admin user-management commands accept a numeric Telegram user ID or a unique `@username` already known to the bot: `/admin approve <id|@username>`, `/admin ban <id|@username>`, `/admin unban <id|@username>`, `/admin remove <id|@username>`, `/admin promote <id|@username>`, and `/admin demote <id|@username>`. For example, `/admin remove @alice123` or `/admin ban 123456789`. Usernames are resolved from the bot's stored user list; use a numeric ID if the username is unknown or ambiguous. Only the owner can promote, demote, or remove admin accounts; the dashboard only shows admin-management actions to the owner. Other admin commands include `/admin users`, `/admin changepassword`, `/admin mfa`, and `/admin logout`.
 
-On first admin login, send a password of at least eight characters when prompted. Admin password and MFA messages are deleted where Telegram permits; do not assume message deletion removes all copies or notifications. Set up MFA with `/admin mfa` and store the authenticator recovery information safely.
+The configured owner (`OWNER_ID`) is automatically signed in to the admin panel without a password. This makes control of the owner's Telegram account the only login barrier; secure it with Telegram's own two-step verification and do not share the account. Other admins set a password of at least eight characters on first login. Admin password and MFA messages are deleted where Telegram permits; do not assume message deletion removes all copies or notifications. Non-owner admins can set up MFA with `/admin mfa` and should store authenticator recovery information safely.
 
 ## Export and rebuild a file
 
