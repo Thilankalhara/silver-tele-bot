@@ -193,23 +193,10 @@ async def run_job(url: str, status_msg: Message,
         stored = True
         row = db.get_file(file_id)
         part_count = len(db.get_parts(file_id))
-        joiner_note = ""
         if part_count > 1:
-            await status_msg.edit_text(
-                "All parts are stored in Telegram. Sending the joiner tools...")
-            try:
-                await send_joiner_files(status_msg.chat.id)
-            except Exception:
-                log.exception("Could not send joiner tools after multipart upload")
-                joiner_note = (
-                    "\nCould not send the joiner tools automatically. "
-                    "Use /export to retry.")
-            else:
-                joiner_note = (
-                    "\nJoiner tools are attached below. Export all parts and "
-                    "manifest.json, put everything in one folder, and run "
-                    "join_setup.bat on Windows.")
-            export_note = "Tap Export parts to receive all parts and the manifest."
+            export_note = (
+                "Tap Export parts below to receive all parts, the manifest, "
+                "and one set of joiner tools.")
         else:
             export_note = (
                 "Tap Export parts to receive the file. No joiner is needed.")
@@ -218,7 +205,7 @@ async def run_job(url: str, status_msg: Message,
         ]])
         await status_msg.edit_text(
             f"Stored in Telegram as parts, server storage released.\n"
-            f"{file_line(row)}\n{export_note}{joiner_note}",
+            f"{file_line(row)}\n{export_note}",
             reply_markup=keyboard)
     except asyncio.CancelledError:
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -505,12 +492,6 @@ async def do_export(chat_id: int, file_id: int) -> None:
         return
     parts = db.get_parts(file_id)
     multipart = len(parts) > 1
-    if multipart:
-        try:
-            await send_joiner_files(chat_id)
-        except Exception as exc:
-            log.exception("Could not send joiner files during export")
-            await app.send_message(chat_id, f"Joiner files could not be sent: {exc}")
     await app.send_message(
         chat_id,
         f"Export #{file_id}: {row['name']} ({human_size(row['size'])}, "
@@ -537,6 +518,14 @@ async def do_export(chat_id: int, file_id: int) -> None:
                 encoding="utf-8")
             await app.send_document(chat_id, str(manifest_path),
                                     caption="manifest.json (part index + hashes)")
+    if multipart:
+        try:
+            await send_joiner_files(chat_id)
+        except Exception as exc:
+            log.exception("Could not send joiner files during export")
+            await app.send_message(
+                chat_id, f"Parts and manifest were sent, but joiner files "
+                f"could not be sent: {exc}")
 
 
 async def send_joiner_files(chat_id: int) -> None:

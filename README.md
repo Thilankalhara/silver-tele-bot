@@ -139,7 +139,7 @@ The configured owner (`OWNER_ID`) is automatically signed in to the admin panel 
 
 ## Export and rebuild a file
 
-For multi-part files, the bot sends the joiner tools when upload completes. Use the **Export parts** button or `/export <id>` to download all parts, `manifest.json`, and the joiner files into the **same folder**. On Windows, run `join_setup.bat`; on a system with Python, run:
+For multi-part files, use the **Export parts** button or `/export <id>` to receive the parts, `manifest.json`, and one set of joiner tools. Put them into the **same folder**. On Windows, run `join_setup.bat`; on a system with Python, run:
 
 ```bash
 python join_setup.py
