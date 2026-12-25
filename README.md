@@ -133,7 +133,7 @@ Review `.env.example` for the complete template. The Docker Compose configuratio
 
 Bot-token sessions register this command list with Telegram at startup. User-session mode cannot configure the slash-command menu. Admins can use `/stop all` after logging in to cancel the active job and every queued job.
 
-New users must request access and be approved. Admin commands include `/admin users`, `/admin approve <id>`, `/admin ban <id>`, `/admin unban <id>`, `/admin remove <id>`, `/admin promote <id>`, `/admin demote <id>`, `/admin changepassword`, `/admin mfa`, and `/admin logout`. Only the owner can promote or demote admins.
+New users must request access and be approved. Admin user-management commands accept a numeric Telegram user ID or a unique `@username` already known to the bot: `/admin approve <id|@username>`, `/admin ban <id|@username>`, `/admin unban <id|@username>`, `/admin remove <id|@username>`, `/admin promote <id|@username>`, and `/admin demote <id|@username>`. For example, `/admin remove @alice123` or `/admin ban 123456789`. Usernames are resolved from the bot's stored user list; use a numeric ID if the username is unknown or ambiguous. Only the owner can promote or demote admins. Other admin commands include `/admin users`, `/admin changepassword`, `/admin mfa`, and `/admin logout`.
 
 On first admin login, send a password of at least eight characters when prompted. Admin password and MFA messages are deleted where Telegram permits; do not assume message deletion removes all copies or notifications. Set up MFA with `/admin mfa` and store the authenticator recovery information safely.
 

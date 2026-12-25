@@ -329,6 +329,20 @@ class Database:
         return self._execute(
             "SELECT * FROM users WHERE telegram_id=?", (telegram_id,)).fetchone()
 
+    def resolve_user_identifier(self, identifier: str) -> Optional[int]:
+        value = identifier[1:] if identifier.startswith("@") else identifier
+        if re.fullmatch(r"[0-9]{1,19}", value):
+            user_id = int(value)
+            return user_id if 0 < user_id <= 9_223_372_036_854_775_807 else None
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", value):
+            return None
+        matches = self._execute(
+            "SELECT telegram_id FROM users WHERE LOWER(username)=LOWER(?)",
+            (value,)).fetchall()
+        if len(matches) != 1:
+            return None
+        return int(matches[0]["telegram_id"])
+
     def list_users(self) -> list[DatabaseRow]:
         return self._execute(
             "SELECT * FROM users ORDER BY role, telegram_id").fetchall()

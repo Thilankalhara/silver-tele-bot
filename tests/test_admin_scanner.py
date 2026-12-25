@@ -44,6 +44,20 @@ def test_owner_cannot_be_removed(tmp_path):
     assert db.get_user(222) is None
 
 
+def test_user_identifier_resolves_ids_and_unique_usernames(tmp_path):
+    db = Database(tmp_path / "index.db")
+    db.upsert_user(222, "Alice_123")
+
+    assert db.resolve_user_identifier("222") == 222
+    assert db.resolve_user_identifier("@222") == 222
+    assert db.resolve_user_identifier("@alice_123") == 222
+    assert db.resolve_user_identifier("@unknown_user") is None
+    assert db.resolve_user_identifier("-222") is None
+
+    db.upsert_user(333, "Alice_123")
+    assert db.resolve_user_identifier("@Alice_123") is None
+
+
 def test_scanner_zip_with_exe_report(tmp_path):
     path = tmp_path / "setup.zip"
     with zipfile.ZipFile(path, "w") as zf:

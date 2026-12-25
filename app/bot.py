@@ -503,9 +503,9 @@ def dashboard_text() -> str:
         "\nCommands:\n"
         "/stop all - cancel the active job and all queued jobs\n"
         "/admin users - list users\n"
-        "/admin approve <id> | /admin ban <id> | /admin unban <id>\n"
-        "/admin remove <id> - remove user (owner protected)\n"
-        "/admin promote <id> | /admin demote <id> (owner only)\n"
+        "/admin approve <id|@username> | /admin ban <id|@username>\n"
+        "/admin unban <id|@username> | /admin remove <id|@username>\n"
+        "/admin promote <id|@username> | /admin demote <id|@username> (owner only)\n"
         "/admin changepassword - change your admin password\n"
         "/admin mfa - set up authenticator app (30s code)\n"
         "/admin logout")
@@ -552,10 +552,17 @@ async def cmd_admin(_, message: Message) -> None:
                          f"[{u['role']}/{u['status']}]")
         await message.reply_text("\n".join(lines) or "No users.")
     elif action in ("approve", "ban", "unban", "remove", "promote", "demote"):
-        if len(args) < 2 or not args[1].lstrip("-").isdigit():
-            await message.reply_text(f"Usage: /admin {action} <user_id>")
+        if len(args) != 2:
+            await message.reply_text(
+                f"Usage: /admin {action} <user_id|@username>")
             return
-        target_id = int(args[1])
+        target_id = db.resolve_user_identifier(args[1])
+        if target_id is None:
+            await message.reply_text(
+                "User not found or username is ambiguous. Use a positive "
+                "Telegram user ID, or a unique @username already known to "
+                "the bot.")
+            return
         target = db.get_user(target_id)
         if target_id == cfg.owner_id:
             await message.reply_text("Owner can never be banned, removed, or demoted.")
