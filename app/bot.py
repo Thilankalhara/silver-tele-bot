@@ -160,8 +160,15 @@ async def run_job(url: str, status_msg: Message) -> None:
 
     existing = db.find_by_url(url)
     if existing:
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "Export parts",
+                callback_data=f"export:{existing['id']}",
+            )
+        ]])
         await status_msg.edit_text(
-            f"Already in Telegram storage:\n{file_line(existing)}")
+            f"Already in Telegram storage:\n{file_line(existing)}",
+            reply_markup=keyboard)
         return
 
     job_dir = Path(tempfile.mkdtemp(prefix="job_", dir=cfg.work_dir))
@@ -423,7 +430,9 @@ async def cmd_export(_, message: Message) -> None:
         return
     parts = message.text.split()
     if len(parts) < 2 or not parts[1].isdigit():
-        await message.reply_text("Usage: /export <id>  (see /list)")
+        await message.reply_text(
+            "Use /export <id> (for example, /export 3). See /list for file IDs, "
+            "or tap Export parts on the stored-file message.")
         return
     await do_export(message.chat.id, int(parts[1]))
 
