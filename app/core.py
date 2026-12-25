@@ -11,10 +11,12 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import mimetypes
 import os
 import re
 import shutil
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -115,6 +117,16 @@ def sanitize_filename(name: str) -> str:
 def filename_from_url(url: str) -> str:
     path = urlparse(url).path
     return sanitize_filename(Path(path).name or "download.bin")
+
+
+def infer_filename_extension(filename: str, content_type: str) -> str:
+    if Path(filename).suffix:
+        return filename
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type in ("text/html", "application/xhtml+xml"):
+        return filename
+    extension = mimetypes.guess_extension(media_type, strict=False)
+    return sanitize_filename(filename + extension) if extension else filename
 
 
 def validate_url(url: str) -> str:
@@ -451,6 +463,8 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
                 filename = sanitize_filename(match.group(1))
             elif head.url.path:
                 filename = filename_from_url(str(head.url))
+            filename = infer_filename_extension(
+                filename, head.headers.get("content-type", ""))
     except Exception:
         pass
 
@@ -540,10 +554,11 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
                 match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disposition)
                 if match:
                     filename = sanitize_filename(match.group(1))
-                    dest = dest_dir / filename
                 elif resp.url.path:
                     filename = filename_from_url(str(resp.url))
-                    dest = dest_dir / filename
+                filename = infer_filename_extension(
+                    filename, resp.headers.get("content-type", ""))
+                dest = dest_dir / filename
                 if not total:
                     total = int(resp.headers.get("content-length") or 0)
                 await progress(
@@ -565,6 +580,117 @@ async def download_url(url: str, dest_dir: Path, cfg: Config,
     if not dest.is_file() or dest.stat().st_size == 0:
         raise RuntimeError("Download produced no file")
     return dest
+
+
+def available_video_heights(info: dict) -> list[int]:
+    heights = {
+        int(item["height"])
+        for item in info.get("formats", [])
+        if item.get("height")
+        and item.get("vcodec") != "none"
+        and str(item["height"]).isdigit()
+    }
+    return sorted(heights, reverse=True)
+
+
+def video_format_selector(height: int | None = None) -> str:
+    if height is None:
+        return "bestvideo+bestaudio/best"
+    if height <= 0:
+        raise ValueError("Video height must be positive")
+    return (f"bestvideo[height<={height}]+bestaudio/"
+            f"best[height<={height}]")
+
+
+class VideoInspectionError(RuntimeError):
+    pass
+
+
+def _extract_video_info(url: str) -> dict | None:
+    from yt_dlp import YoutubeDL  # type: ignore[reportMissingModuleSource]
+    from yt_dlp.utils import (  # type: ignore[reportMissingModuleSource]
+        DownloadError, UnsupportedError)
+
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 20,
+        "retries": 1,
+    }
+    try:
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except UnsupportedError:
+        return None
+    except DownloadError as exc:
+        raise VideoInspectionError(str(exc)) from exc
+    return info if isinstance(info, dict) and available_video_heights(info) else None
+
+
+async def inspect_video_url(url: str) -> dict | None:
+    return await asyncio.to_thread(_extract_video_info, url)
+
+
+async def download_video_url(
+    url: str,
+    dest_dir: Path,
+    format_selector: str,
+    output_name: str,
+    progress: ProgressCb = _noop,
+) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_filename(output_name).replace("%", "_")[:160]
+    template = str(dest_dir / f"{stem}.%(ext)s")
+    await progress(f"Downloading video: {stem}\n{progress_bar(0, 0)}")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "yt_dlp", "--newline", "--no-playlist",
+        "--no-warnings", "--no-write-subs", "--no-write-thumbnail",
+        "--format", format_selector, "--output", template, url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    output_tail: list[str] = []
+    try:
+        assert proc.stdout is not None
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            text = line.decode(errors="replace").strip()
+            if text:
+                output_tail.append(text)
+                if len(output_tail) > 20:
+                    output_tail.pop(0)
+            match = re.search(r"\[download\]\s+([\d.]+)%", text)
+            if match:
+                percent = min(100.0, float(match.group(1)))
+                await progress(
+                    f"Downloading video: {stem}\n"
+                    f"{progress_bar(int(percent * 10), 1000)}\n{percent:.1f}%")
+        return_code = await proc.wait()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise
+
+    if return_code != 0:
+        detail = "\n".join(output_tail)[-500:]
+        detail = re.sub(r"https?://\S+", "[source URL]", detail)
+        raise RuntimeError(
+            "Video download failed. Check that the source is public and "
+            "supported, and that ffmpeg is installed.\n" + detail)
+
+    candidates = [
+        path for path in dest_dir.iterdir()
+        if path.is_file()
+        and path.name.startswith(f"{stem}.")
+        and not path.name.endswith((".part", ".ytdl", ".temp"))
+    ]
+    if not candidates:
+        raise RuntimeError("Video downloader finished but produced no output file")
+    return max(candidates, key=lambda path: path.stat().st_size)
 
 
 async def process_local_file(src: Path, source_url: str, cfg: Config, db: Database,
@@ -651,35 +777,44 @@ async def process_local_file(src: Path, source_url: str, cfg: Config, db: Databa
 
         workers = [asyncio.create_task(worker()) for _ in range(cfg.upload_workers)]
         try:
-            with src.open("rb") as fin:
-                idx = 0
-                while True:
-                    part_name = f"{src.name}.part{idx + 1:03d}"
-                    part_path = job_dir / part_name
-                    written = 0
-                    current_part_size = min(part_size, size - idx * part_size)
-                    part_hash = hashlib.sha256()
-                    with part_path.open("wb") as fout:
-                        while written < part_size:
-                            data = fin.read(min(CHUNK, part_size - written))
-                            if not data:
-                                break
-                            fout.write(data)
-                            part_hash.update(data)
-                            written += len(data)
-                            await progress(
-                                f"Preparing part {idx + 1}/{total_parts}: {src.name}\n"
-                                f"{progress_bar(written, current_part_size)}\n"
-                                f"{human_size(written)} / {human_size(current_part_size)}"
-                            )
-                    if written == 0:
-                        part_path.unlink(missing_ok=True)
-                        break
-                    idx += 1
-                    db.add_part(file_id, idx, part_name, written, part_hash.hexdigest())
-                    await queue.put((idx, part_path, part_name))
-                    if written < part_size:
-                        break
+            if total_parts == 1:
+                await progress(
+                    f"Preparing {src.name}\n"
+                    f"{progress_bar(size, size)}\n{human_size(size)}")
+                db.add_part(file_id, 1, src.name, size, sha)
+                await queue.put((1, src, src.name))
+            else:
+                with src.open("rb") as fin:
+                    idx = 0
+                    while True:
+                        part_name = f"{src.name}.part{idx + 1:03d}"
+                        part_path = job_dir / part_name
+                        written = 0
+                        current_part_size = min(part_size, size - idx * part_size)
+                        part_hash = hashlib.sha256()
+                        with part_path.open("wb") as fout:
+                            while written < part_size:
+                                data = fin.read(min(CHUNK, part_size - written))
+                                if not data:
+                                    break
+                                fout.write(data)
+                                part_hash.update(data)
+                                written += len(data)
+                                await progress(
+                                    f"Preparing part {idx + 1}/{total_parts}: {src.name}\n"
+                                    f"{progress_bar(written, current_part_size)}\n"
+                                    f"{human_size(written)} / "
+                                    f"{human_size(current_part_size)}"
+                                )
+                        if written == 0:
+                            part_path.unlink(missing_ok=True)
+                            break
+                        idx += 1
+                        db.add_part(file_id, idx, part_name, written,
+                                    part_hash.hexdigest())
+                        await queue.put((idx, part_path, part_name))
+                        if written < part_size:
+                            break
             for _ in workers:
                 await queue.put(None)
             await asyncio.gather(*workers)

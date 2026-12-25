@@ -1,12 +1,12 @@
 # Telegram Download Manager Bot
 
-Download files from HTTP/HTTPS links, scan them, split large files into Telegram-sized parts, and store the parts in a private Telegram channel. Users can export the parts and rebuild the original file with SHA-256 verification.
+Download files from supported public video pages or direct HTTP/HTTPS links, choose an available video quality, scan the download, split large files into Telegram-sized parts, and store them in a private Telegram channel. Site support varies, and private/login-required media is not accessed. Users can export the parts and rebuild the original file with SHA-256 verification.
 
 > **Important:** This project is intended for links and files you have permission to download and share. A virus scan is not a guarantee that a file is safe. Review the report and only run files from sources you trust.
 
 ## What it does
 
-1. An approved user sends `/download <url>` (or sends a plain HTTP/HTTPS URL).
+1. An approved user sends `/download <url>` (or sends a supported video URL or direct HTTP/HTTPS file URL).
 2. The bot downloads the file to its server and scans it before upload.
 3. The file is divided into parts (1,900 MiB by default) and uploaded to a private Telegram storage channel.
 4. After the parts and manifest are uploaded, the bot removes the local job files.
@@ -70,7 +70,7 @@ The Compose file mounts `data/` and `work/` on the host. Back up `data/` to pres
 
 ## Run without Docker
 
-Install the requirements and [aria2](https://aria2.github.io/) for segmented downloads. Install ClamAV if you want antivirus scanning on this setup.
+Install the requirements, [aria2](https://aria2.github.io/) for segmented direct downloads, and FFmpeg for joining separately downloaded video/audio streams. Install ClamAV if you want antivirus scanning on this setup.
 
 ```bash
 python -m venv .venv
@@ -123,7 +123,7 @@ Review `.env.example` for the complete template. The Docker Compose configuratio
 | --- | --- |
 | `/start` | Show help or request access |
 | `/id` | Show the sender's Telegram user ID and current chat ID |
-| `/download <url>` | Queue an HTTP/HTTPS download; invalid links are rejected |
+| `/download <url>` | Select quality for supported video links or queue a direct HTTP/HTTPS download |
 | `/stop` | Cancel your own active and queued downloads; `/stop all` is admin-only |
 | `/list` | List completed files |
 | `/search <name>` | Search the completed-file catalog |
@@ -133,7 +133,7 @@ Review `.env.example` for the complete template. The Docker Compose configuratio
 
 Bot-token sessions register this command list with Telegram at startup. User-session mode cannot configure the slash-command menu. Admins can use `/stop all` after logging in to cancel the active job and every queued job.
 
-New users must request access and be approved. Admin user-management commands accept a numeric Telegram user ID or a unique `@username` already known to the bot: `/admin approve <id|@username>`, `/admin ban <id|@username>`, `/admin unban <id|@username>`, `/admin remove <id|@username>`, `/admin promote <id|@username>`, and `/admin demote <id|@username>`. For example, `/admin remove @alice123` or `/admin ban 123456789`. Usernames are resolved from the bot's stored user list; use a numeric ID if the username is unknown or ambiguous. Only the owner can promote or demote admins. Other admin commands include `/admin users`, `/admin changepassword`, `/admin mfa`, and `/admin logout`.
+New users must request access and be approved. Admin user-management commands accept a numeric Telegram user ID or a unique `@username` already known to the bot: `/admin approve <id|@username>`, `/admin ban <id|@username>`, `/admin unban <id|@username>`, `/admin remove <id|@username>`, `/admin promote <id|@username>`, and `/admin demote <id|@username>`. For example, `/admin remove @alice123` or `/admin ban 123456789`. Usernames are resolved from the bot's stored user list; use a numeric ID if the username is unknown or ambiguous. Only the owner can promote, demote, or remove admin accounts; the admin dashboard displays promote/demote commands only to the owner. Other admin commands include `/admin users`, `/admin changepassword`, `/admin mfa`, and `/admin logout`.
 
 On first admin login, send a password of at least eight characters when prompted. Admin password and MFA messages are deleted where Telegram permits; do not assume message deletion removes all copies or notifications. Set up MFA with `/admin mfa` and store the authenticator recovery information safely.
 
@@ -147,6 +147,7 @@ python join_setup.py
 
 The joiner checks part sizes and SHA-256 hashes, then verifies the rebuilt file against the original hash. Reassembling an executable or archive does not make it safe to run or extract.
 The exported manifest contains only reconstruction metadata; Telegram file, message, and storage-chat identifiers are kept internal to the bot.
+Single-part files are exported with their original filename and extension. Files split into multiple parts must be joined with the supplied helper before opening or playing.
 
 ## Scanning and security notes
 

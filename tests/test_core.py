@@ -6,7 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "app"))
 
 from core import (Config, Database, process_local_file, progress_bar,
-                 sanitize_filename, validate_url)
+                 available_video_heights, infer_filename_extension,
+                 sanitize_filename, validate_url, video_format_selector)
 
 
 class FakeUploader:
@@ -42,6 +43,25 @@ def test_unknown_size_progress_bar_shows_download_activity():
 
     assert initial != after_one_chunk
     assert initial.endswith("] ?")
+
+
+def test_infer_extension_for_extensionless_media_filename():
+    assert infer_filename_extension("ZrYxhByb", "video/mp4") == "ZrYxhByb.mp4"
+    assert infer_filename_extension("video.webm", "video/mp4") == "video.webm"
+    assert infer_filename_extension("watch", "text/html") == "watch"
+
+
+def test_available_video_qualities_and_format_selectors():
+    info = {"formats": [
+        {"height": 360, "vcodec": "avc1"},
+        {"height": 720, "vcodec": "avc1"},
+        {"height": 720, "vcodec": "vp9"},
+        {"height": None, "vcodec": "none"},
+    ]}
+    assert available_video_heights(info) == [720, 360]
+    assert video_format_selector(720) == (
+        "bestvideo[height<=720]+bestaudio/best[height<=720]")
+    assert video_format_selector() == "bestvideo+bestaudio/best"
 
 
 def test_pipeline_split_upload_auto_release(tmp_path):
@@ -80,6 +100,22 @@ def test_pipeline_split_upload_auto_release(tmp_path):
         "index", "name", "size", "sha256"}
     assert all(not key.startswith("telegram_")
                for part in public_manifest["parts"] for key in part)
+
+
+def test_single_part_upload_keeps_original_filename(tmp_path):
+    cfg = make_cfg(tmp_path)
+    db = Database(cfg.db_path)
+    job = tmp_path / "single"
+    job.mkdir()
+    src = job / "ZrYxhByb.mp4"
+    src.write_bytes(b"video data")
+    uploader = FakeUploader()
+
+    file_id = asyncio.run(process_local_file(
+        src, "https://example.com/ZrYxhByb.mp4", cfg, db, uploader))
+
+    assert db.get_parts(file_id)[0]["name"] == "ZrYxhByb.mp4"
+    assert uploader.uploads[0][0] == "ZrYxhByb.mp4"
 
 
 def test_duplicate_hash_releases_local_copy(tmp_path):

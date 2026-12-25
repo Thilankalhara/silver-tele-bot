@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import shutil
 import tempfile
@@ -32,7 +33,9 @@ from pyrogram.types import (
 from auth import (generate_totp_secret, hash_password, hash_token, totp_uri,
                   verify_master_token, verify_password, verify_totp)
 from core import (Config, Database, download_url, human_size,
-                  process_local_file, validate_url)
+                  available_video_heights, download_video_url,
+                  inspect_video_url, process_local_file, VideoInspectionError,
+                  validate_url, video_format_selector)
 from job_queue import DownloadJob, remove_queued_jobs
 
 logging.basicConfig(level=logging.INFO,
@@ -73,6 +76,7 @@ current_requester_id: int | None = None
 current_cancel_requested = False
 states: dict[int, dict] = {}       # user_id -> {"flow": ..., ...}
 sessions: dict[int, str] = {}      # user_id -> raw session token (memory only)
+pending_video_choices: dict[str, dict] = {}
 
 
 class TelegramUploader:
@@ -143,7 +147,9 @@ async def delete_quietly(message: Message) -> None:
 
 
 # ---------- download job ----------
-async def run_job(url: str, status_msg: Message) -> None:
+async def run_job(url: str, status_msg: Message,
+                  format_selector: str | None = None,
+                  output_name: str | None = None) -> None:
     last_edit = 0.0
     stored = False
 
@@ -173,7 +179,11 @@ async def run_job(url: str, status_msg: Message) -> None:
 
     job_dir = Path(tempfile.mkdtemp(prefix="job_", dir=cfg.work_dir))
     try:
-        src = await download_url(url, job_dir, cfg, progress)
+        if format_selector and output_name:
+            src = await download_video_url(
+                url, job_dir, format_selector, output_name, progress)
+        else:
+            src = await download_url(url, job_dir, cfg, progress)
 
         uploader = TelegramUploader(app, cfg.storage_chat_id)
         file_id = await process_local_file(src, url, cfg, db, uploader, progress)
@@ -230,7 +240,8 @@ async def queue_worker() -> None:
         current_cancel_requested = False
         try:
             current_task = asyncio.create_task(
-                run_job(job.url, job.status_message))
+                run_job(job.url, job.status_message,
+                        job.format_selector, job.output_name))
             await current_task
         except asyncio.CancelledError:
             pass
@@ -261,7 +272,7 @@ async def cmd_help(_, message: Message) -> None:
         return
     await message.reply_text(
         "Download Manager Bot\n\n"
-        "Send a download link, or:\n"
+        "Send a supported video link or a direct HTTP/HTTPS file link, or:\n"
         "/download <link> - download, virus scan, split parts, push to Telegram\n"
         "/stop - cancel your active and queued downloads; admins can use /stop all\n"
         "/list - stored files\n"
@@ -270,7 +281,8 @@ async def cmd_help(_, message: Message) -> None:
         "/status - queue + disk\n"
         "/admin - admin login/dashboard (admins only)\n\n"
         "Exe, zip, video, anything: export all parts into one folder, "
-        "run the joiner, original file is rebuilt exact.")
+        "run the joiner, original file is rebuilt exact.\n"
+        "Supported public video links show quality options; site support varies.")
 
 
 @app.on_callback_query(filters.regex(r"^access:request$"))
@@ -307,8 +319,103 @@ async def enqueue(url: str, message: Message) -> None:
         await message.reply_text(f"❌ Invalid link: {exc}")
         return
     status = await message.reply_text(
+        "Checking the link for available video qualities...")
+    try:
+        info = await inspect_video_url(url)
+    except VideoInspectionError as exc:
+        detail = re.sub(r"https?://\S+", "[source URL]", str(exc))[:500]
+        await status.edit_text(
+            f"Could not inspect this video link: {detail}", parse_mode=None)
+        return
+    if info:
+        heights = available_video_heights(info)
+        token = secrets.token_urlsafe(7)
+        now = time.monotonic()
+        for key in [key for key, choice in pending_video_choices.items()
+                    if now - choice["created_at"] > 600]:
+            pending_video_choices.pop(key, None)
+        if len(pending_video_choices) >= 256:
+            oldest = min(pending_video_choices,
+                         key=lambda key: pending_video_choices[key]["created_at"])
+            pending_video_choices.pop(oldest, None)
+        pending_video_choices[token] = {
+            "url": url,
+            "requester_id": requester.id,
+            "output_name": str(info.get("title") or info.get("id") or "video"),
+            "heights": heights,
+            "created_at": now,
+        }
+        buttons = [
+            InlineKeyboardButton(
+                f"{height}p",
+                callback_data=f"videoq:{token}:{height}")
+            for height in heights
+        ]
+        buttons.append(InlineKeyboardButton(
+            "Best", callback_data=f"videoq:{token}:best"))
+        keyboard = InlineKeyboardMarkup(
+            [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+            + [[InlineKeyboardButton(
+                "Cancel", callback_data=f"videoq:{token}:cancel")]])
+        title = str(info.get("title") or "Video")[:200]
+        await status.edit_text(
+            f"Video: {title}\nChoose an available quality:",
+            reply_markup=keyboard, parse_mode=None)
+        return
+
+    await status.edit_text(
         f"Queued (position {job_queue.qsize() + 1}): {url}")
     await job_queue.put(DownloadJob(url, status, requester.id))
+
+
+@app.on_callback_query(filters.regex(
+        r"^videoq:([A-Za-z0-9_-]+):(best|[0-9]{1,4}|cancel)$"))
+async def cb_video_quality(_, query) -> None:
+    match = re.fullmatch(
+        r"videoq:([A-Za-z0-9_-]+):(best|[0-9]{1,4}|cancel)",
+        query.data or "")
+    if not match or not query.message or not query.from_user:
+        await query.answer("This quality selection is no longer available.",
+                           show_alert=True)
+        return
+    token, choice = match.groups()
+    pending = pending_video_choices.get(token)
+    if not pending or pending["requester_id"] != query.from_user.id:
+        await query.answer("This quality selection expired or belongs to someone else.",
+                           show_alert=True)
+        return
+    if time.monotonic() - pending["created_at"] > 600:
+        pending_video_choices.pop(token, None)
+        await query.answer("This quality selection has expired.",
+                           show_alert=True)
+        return
+    user_row = db.get_user(query.from_user.id)
+    if not user_row or user_row["status"] != "approved":
+        pending_video_choices.pop(token, None)
+        await query.answer("Access is no longer approved.", show_alert=True)
+        return
+    if choice == "cancel":
+        pending_video_choices.pop(token, None)
+        await query.message.edit_text("Video download cancelled.")
+        await query.answer()
+        return
+    if choice != "best" and int(choice) not in pending["heights"]:
+        await query.answer("That quality is not available.", show_alert=True)
+        return
+
+    pending_video_choices.pop(token, None)
+    selector = video_format_selector(
+        None if choice == "best" else int(choice))
+    status = query.message
+    await status.edit_text(
+        f"Queued (position {job_queue.qsize() + 1}): "
+        f"{pending['output_name']} "
+        f"({choice if choice == 'best' else choice + 'p'})",
+        parse_mode=None)
+    await job_queue.put(DownloadJob(
+        pending["url"], status, query.from_user.id, selector,
+        pending["output_name"]))
+    await query.answer("Quality selected; download queued.")
 
 
 @app.on_message(filters.command("download"))
@@ -472,7 +579,7 @@ async def cmd_status(_, message: Message) -> None:
 
 
 # ---------- admin ----------
-def dashboard_text() -> str:
+def dashboard_text(user_id: int) -> str:
     usage = shutil.disk_usage(cfg.work_dir)
     s = db.stats()
     users = db.list_users()
@@ -499,16 +606,22 @@ def dashboard_text() -> str:
                      f"up {human_size(net.bytes_sent)}")
     except Exception:
         lines.append("CPU/RAM: install psutil for resource stats")
-    lines.append(
-        "\nCommands:\n"
+    commands = [
         "/stop all - cancel the active job and all queued jobs\n"
         "/admin users - list users\n"
         "/admin approve <id|@username> | /admin ban <id|@username>\n"
-        "/admin unban <id|@username> | /admin remove <id|@username>\n"
-        "/admin promote <id|@username> | /admin demote <id|@username> (owner only)\n"
+        "/admin unban <id|@username> | /admin remove <id|@username>"
+    ]
+    if user_id == cfg.owner_id:
+        commands.append(
+            "/admin promote <id|@username> | /admin demote <id|@username>\n"
+            "Only the owner can promote, demote, or remove admins.")
+    commands.extend([
         "/admin changepassword - change your admin password\n"
         "/admin mfa - set up authenticator app (30s code)\n"
-        "/admin logout")
+        "/admin logout"
+    ])
+    lines.append("\nCommands:\n" + "\n".join(commands))
     return "\n".join(lines)
 
 
@@ -544,7 +657,7 @@ async def cmd_admin(_, message: Message) -> None:
 
     # Logged-in admin actions
     if action in ("", "dashboard"):
-        await message.reply_text(dashboard_text())
+        await message.reply_text(dashboard_text(user.id))
     elif action == "users":
         lines = []
         for u in db.list_users():
@@ -556,6 +669,9 @@ async def cmd_admin(_, message: Message) -> None:
             await message.reply_text(
                 f"Usage: /admin {action} <user_id|@username>")
             return
+        if action in ("promote", "demote") and user.id != cfg.owner_id:
+            await message.reply_text("Only the owner can promote/demote admins.")
+            return
         target_id = db.resolve_user_identifier(args[1])
         if target_id is None:
             await message.reply_text(
@@ -566,9 +682,6 @@ async def cmd_admin(_, message: Message) -> None:
         target = db.get_user(target_id)
         if target_id == cfg.owner_id:
             await message.reply_text("Owner can never be banned, removed, or demoted.")
-            return
-        if action in ("promote", "demote") and user.id != cfg.owner_id:
-            await message.reply_text("Only the owner can promote/demote admins.")
             return
         if target and target["role"] == "admin" and user.id != cfg.owner_id \
                 and action in ("ban", "remove"):
@@ -618,7 +731,7 @@ async def cmd_admin(_, message: Message) -> None:
             f"URI: {totp_uri(secret, str(user.id))}\n\n"
             "Codes change every 30 seconds. Keep the secret private.")
     else:
-        await message.reply_text(dashboard_text())
+        await message.reply_text(dashboard_text(user.id))
 
 
 @app.on_callback_query(filters.regex(r"^(approve|ban):(\d+)$"))
@@ -664,7 +777,8 @@ async def text_handler(_, message: Message) -> None:
             states.pop(user.id, None)
             start_session(user.id)
             await app.send_message(message.chat.id,
-                                   "Admin password set. Logged in.\n\n" + dashboard_text())
+                                   "Admin password set. Logged in.\n\n"
+                                   + dashboard_text(user.id))
             return
 
         if flow == "login_password":
@@ -686,7 +800,8 @@ async def text_handler(_, message: Message) -> None:
                     states.pop(user.id, None)
                     start_session(user.id)
                     await app.send_message(message.chat.id,
-                                           "Admin logged in.\n\n" + dashboard_text())
+                                           "Admin logged in.\n\n"
+                                           + dashboard_text(user.id))
             else:
                 failed = (row["failed_logins"] or 0) + 1 if row else 1
                 locked = int(time.time()) + 900 if failed >= 5 else 0
@@ -711,7 +826,7 @@ async def text_handler(_, message: Message) -> None:
                     message.chat.id,
                     "Master token accepted. Owner access granted. "
                     "Change your admin password now with /admin changepassword.\n\n"
-                    + dashboard_text())
+                    + dashboard_text(user.id))
             else:
                 await app.send_message(message.chat.id,
                                        "Master token rejected. Access denied.")
@@ -723,7 +838,7 @@ async def text_handler(_, message: Message) -> None:
                 start_session(user.id)
                 await app.send_message(message.chat.id,
                                        "MFA verified. Admin logged in.\n\n"
-                                       + dashboard_text())
+                                       + dashboard_text(user.id))
             else:
                 await app.send_message(message.chat.id,
                                        "Wrong authenticator code. Send /admin to retry.")

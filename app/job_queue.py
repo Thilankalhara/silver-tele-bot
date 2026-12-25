@@ -8,6 +8,8 @@ class DownloadJob:
     url: str
     status_message: Any
     requester_id: int
+    format_selector: str | None = None
+    output_name: str | None = None
 
 
 def remove_queued_jobs(
