@@ -146,6 +146,7 @@ python join_setup.py
 ```
 
 The joiner checks part sizes and SHA-256 hashes, then verifies the rebuilt file against the original hash. Reassembling an executable or archive does not make it safe to run or extract.
+The exported manifest contains only reconstruction metadata; Telegram file, message, and storage-chat identifiers are kept internal to the bot.
 
 ## Scanning and security notes
 

@@ -421,8 +421,10 @@ async def do_export(chat_id: int, file_id: int) -> None:
     if multipart:
         with tempfile.TemporaryDirectory() as tmp:
             manifest_path = Path(tmp) / "manifest.json"
-            manifest_path.write_text(json.dumps(db.manifest(file_id), indent=2),
-                                     encoding="utf-8")
+            manifest_path.write_text(
+                json.dumps(db.manifest(file_id, include_telegram_metadata=False),
+                           indent=2),
+                encoding="utf-8")
             await app.send_document(chat_id, str(manifest_path),
                                     caption="manifest.json (part index + hashes)")
 

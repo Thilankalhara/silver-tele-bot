@@ -74,6 +74,12 @@ def test_pipeline_split_upload_auto_release(tmp_path):
     manifest = db.manifest(file_id)
     assert manifest["original_name"] == "setup.bin"
     assert len(manifest["parts"]) == 3
+    assert manifest["parts"][0]["telegram_file_id"] == "fid-1"
+    public_manifest = db.manifest(file_id, include_telegram_metadata=False)
+    assert set(public_manifest["parts"][0]) == {
+        "index", "name", "size", "sha256"}
+    assert all(not key.startswith("telegram_")
+               for part in public_manifest["parts"] for key in part)
 
 
 def test_duplicate_hash_releases_local_copy(tmp_path):

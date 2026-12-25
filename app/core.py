@@ -376,7 +376,8 @@ class Database:
                       (telegram_id,))
         self.conn.commit()
 
-    def manifest(self, file_id: int) -> dict:
+    def manifest(self, file_id: int, *,
+                 include_telegram_metadata: bool = True) -> dict:
         f = self.get_file(file_id)
         if not f:
             raise ValueError(f"No file with id {file_id}")
@@ -391,9 +392,11 @@ class Database:
                     "name": p["name"],
                     "size": p["size"],
                     "sha256": p["sha256"],
-                    "telegram_file_id": p["tg_file_id"],
-                    "telegram_message_id": p["tg_message_id"],
-                    "telegram_chat_id": p["tg_chat_id"],
+                    **({
+                        "telegram_file_id": p["tg_file_id"],
+                        "telegram_message_id": p["tg_message_id"],
+                        "telegram_chat_id": p["tg_chat_id"],
+                    } if include_telegram_metadata else {}),
                 }
                 for p in self.get_parts(file_id)
             ],
