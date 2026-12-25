@@ -179,8 +179,9 @@ async def run_job(url: str, status_msg: Message) -> None:
         file_id = await process_local_file(src, url, cfg, db, uploader, progress)
         stored = True
         row = db.get_file(file_id)
+        part_count = len(db.get_parts(file_id))
         joiner_note = ""
-        if len(db.get_parts(file_id)) > 1:
+        if part_count > 1:
             await status_msg.edit_text(
                 "All parts are stored in Telegram. Sending the joiner tools...")
             try:
@@ -195,13 +196,17 @@ async def run_job(url: str, status_msg: Message) -> None:
                     "\nJoiner tools are attached below. Export all parts and "
                     "manifest.json, put everything in one folder, and run "
                     "join_setup.bat on Windows.")
+            export_note = "Tap Export parts to receive all parts and the manifest."
+        else:
+            export_note = (
+                "Tap Export parts to receive the file. No joiner is needed.")
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("Export parts", callback_data=f"export:{file_id}")
         ]])
         await status_msg.edit_text(
             f"Stored in Telegram as parts, server storage released.\n"
-            f"{file_line(row)}\nTap Export parts to receive every part and "
-            f"the manifest.{joiner_note}", reply_markup=keyboard)
+            f"{file_line(row)}\n{export_note}{joiner_note}",
+            reply_markup=keyboard)
     except asyncio.CancelledError:
         shutil.rmtree(job_dir, ignore_errors=True)
         if stored:
@@ -389,18 +394,23 @@ async def do_export(chat_id: int, file_id: int) -> None:
         await app.send_message(chat_id, f"No completed file #{file_id}.")
         return
     parts = db.get_parts(file_id)
-    try:
-        await send_joiner_files(chat_id)
-    except Exception as exc:
-        log.exception("Could not send joiner files during export")
-        await app.send_message(chat_id, f"Joiner files could not be sent: {exc}")
+    multipart = len(parts) > 1
+    if multipart:
+        try:
+            await send_joiner_files(chat_id)
+        except Exception as exc:
+            log.exception("Could not send joiner files during export")
+            await app.send_message(chat_id, f"Joiner files could not be sent: {exc}")
     await app.send_message(
         chat_id,
         f"Export #{file_id}: {row['name']} ({human_size(row['size'])}, "
         f"{len(parts)} part(s): part001...part{len(parts):03d}).\n"
-        "Download all parts + manifest + joiner into ONE folder, then run "
-        "join_setup.bat (Windows) or join_setup.py. Original file "
-        "(exe/zip/video/anything) is rebuilt and hash-verified.")
+        + ("Download all parts, manifest, and joiner into ONE folder, then run "
+           "join_setup.bat (Windows) or join_setup.py to rebuild and verify "
+           "the original file."
+           if multipart else
+           "This file is one part; download the attachment directly. "
+           "No joiner is needed."))
     for part in parts:
         try:
             await app.copy_message(chat_id, part["tg_chat_id"],
@@ -408,12 +418,13 @@ async def do_export(chat_id: int, file_id: int) -> None:
         except Exception:
             await app.send_document(chat_id, part["tg_file_id"],
                                     caption=part["name"])
-    with tempfile.TemporaryDirectory() as tmp:
-        manifest_path = Path(tmp) / "manifest.json"
-        manifest_path.write_text(json.dumps(db.manifest(file_id), indent=2),
-                                 encoding="utf-8")
-        await app.send_document(chat_id, str(manifest_path),
-                                caption="manifest.json (part index + hashes)")
+    if multipart:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "manifest.json"
+            manifest_path.write_text(json.dumps(db.manifest(file_id), indent=2),
+                                     encoding="utf-8")
+            await app.send_document(chat_id, str(manifest_path),
+                                    caption="manifest.json (part index + hashes)")
 
 
 async def send_joiner_files(chat_id: int) -> None:
