@@ -37,6 +37,7 @@ from core import (Config, Database, download_url, human_size,
                   inspect_video_url, process_local_file, VideoInspectionError,
                   safe_video_error_message, validate_url,
                   video_format_selector)
+from export_delivery import copy_or_send_part
 from job_queue import DownloadJob, remove_queued_jobs
 
 logging.basicConfig(level=logging.INFO,
@@ -502,13 +503,19 @@ async def do_export(chat_id: int, file_id: int) -> None:
            if multipart else
            "This file is one part; download the attachment directly. "
            "No joiner is needed."))
-    for part in parts:
+    for index, part in enumerate(parts, 1):
         try:
-            await app.copy_message(chat_id, part["tg_chat_id"],
-                                   part["tg_message_id"])
+            await copy_or_send_part(app, chat_id, part)
         except Exception:
-            await app.send_document(chat_id, part["tg_file_id"],
-                                    caption=part["name"])
+            log.exception("Could not deliver export part %s/%s",
+                          index, len(parts))
+            await app.send_message(
+                chat_id,
+                f"Export incomplete: part {index}/{len(parts)} "
+                f"({part['name']}) could not be delivered. The manifest and "
+                f"joiner were not sent. Retry with /export {file_id}.",
+                parse_mode=None)
+            return
     if multipart:
         with tempfile.TemporaryDirectory() as tmp:
             manifest_path = Path(tmp) / "manifest.json"
